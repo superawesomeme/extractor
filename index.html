@@ -9,11 +9,13 @@
 <title>Media Extractor</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%232508FF'/%3E%3Cstop offset='1' stop-color='%23FF9ECD'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M32 14v26m0 0-10-10m10 10 10-10M18 48h28' stroke='white' stroke-width='6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
 <!--
-  MEDIA EXTRACTOR: single-file app
-  ================================
-  Everything (markup, styles, adapters, processing, UI) lives in this file.
-  The optional proxy is in proxy/server.mjs (Node, zero dependencies) or
-  proxy/worker.js (Cloudflare Worker). See README.md.
+  MEDIA EXTRACTOR: modular zero-build app
+  =======================================
+  Markup, styles, core runtime, options planner, job runner and UI live here.
+  Platform adapters live in adapters/*.js (one classic UMD script per platform,
+  working over both http:// and file://). The optional proxy lives in
+  proxy/server.mjs (Node, zero dependencies) or proxy/worker.js (Cloudflare Worker).
+  See ARCHITECTURE.md and README.md.
 
   Map of the script blocks (search for the banner text to jump):
     §0  CONFIG                     versions, CDN URLs, thresholds
@@ -23,8 +25,8 @@
     §4  NET                        direct vs proxy transport, binary fetch with progress
     §5  PROCESSING                 ffmpeg.wasm engine, image conversion, ZIP writer
     §6  MEDIA MODEL                Stream / Item / Result constructors, strategy runner
-    §7  ADAPTERS                   one block per platform (YouTube, Instagram, TikTok,
-                                   Facebook, X, Threads, Direct file) + shared helpers
+    §7  ADAPTERS                   loaded from adapters/*.js (shared, youtube, instagram,
+                                   tiktok, facebook, x, threads, direct)
     §8  DETECTION                  URL sniffing and adapter registry
     §9  OPTIONS PLANNER            turns streams into the choices shown in the UI
     §10 JOB RUNNER                 executes a chosen recipe with staged progress
@@ -618,7 +620,7 @@ footer p { margin: 4px 0; }
    §0 CONFIG
    Values most likely to change over time. Platform-specific constants
    (doc_ids, client versions, endpoints) live at the top of each adapter
-   in §7 so that a platform change touches exactly one block.
+   in adapters/<platform>.js so that a platform change touches exactly one file.
    =========================================================================== */
 const APP_VERSION = '1.0.0';
 const CONFIG = {
@@ -1387,7 +1389,7 @@ async function runStrategies(adapter, strategies, match, ctx) {
   const err = best || new ExtractError('NO_MEDIA', 'No strategy produced media.');
   if (err.code === 'PROXY_REQUIRED') { err.message = `${adapter.name} doesn't allow browsers to read its pages directly, so this link needs the proxy.`; err.hints = [HINTS.proxy, HINTS.paste]; err.actions = ['settings', 'paste']; }
   if (!err.actions.length) err.actions = Net.proxy.ok ? ['retry', 'paste'] : ['settings', 'paste'];
-  if (err.code === 'PARSE_FAILED' && !err.hints.length) err.hints = [`${adapter.name} may have changed its page format. The ${adapter.name} adapter in §7 is the only place to update.`, Net.proxy.ytdlp ? '' : HINTS.ytdlp].filter(Boolean);
+  if (err.code === 'PARSE_FAILED' && !err.hints.length) err.hints = [`${adapter.name} may have changed its page format. adapters/${adapter.id}.js is the only file to update.`, Net.proxy.ytdlp ? '' : HINTS.ytdlp].filter(Boolean);
   err.attempts = attempts;
   throw err;
 }
@@ -1431,799 +1433,47 @@ function mapYtdlp(info, m) {
   return Result({ platform: m.platform, id: m.id, url: m.url, title: info.title || firstLine(info.description), author: info.uploader || info.channel || '',
     caption: info.description || '', thumbnail: info.thumbnail || items[0]?.thumbnail || '', duration: info.duration || 0, items, notes: ['Extracted by yt-dlp on the proxy machine.'] });
 }
+
+/* Shared core surface passed to modular platform adapters in adapters/*.js */
+window.ExtractorCore = {
+  CONFIG, NAV_HEADERS, Net, ExtractError, HINTS, Strategies,
+  S, Item, Result, runStrategies, mergeMeta,
+  $, $$, parseDoc, metaOf, scriptJSON, jsonAfter, jsonStrings,
+  nearest, deepFindIn, cookieValue, uniqBy, firstLine, isHttpURL,
+  extFromURL, parseMime, hostOf,
+};
 </script>
+<!-- §7 ADAPTERS: classic UMD scripts so index.html works over both http:// and file:// -->
+<script src="adapters/shared.js"></script>
+<script src="adapters/youtube.js"></script>
+<script src="adapters/instagram.js"></script>
+<script src="adapters/tiktok.js"></script>
+<script src="adapters/facebook.js"></script>
+<script src="adapters/x.js"></script>
+<script src="adapters/threads.js"></script>
+<script src="adapters/direct.js"></script>
 <script>
 'use strict';
 /* ===========================================================================
-   §7 ADAPTERS
-   Contract (each platform is one object; nothing outside it knows its quirks):
-     id, name, mono       registry key, display name, badge monogram
-     hosts                RegExp matched against the URL hostname
-     match(url: URL)      → { kind, id, url, needsResolve?, unsupported? } | null   (pure, no network)
-     describe(match)      → short text for the "detected" hint
-     extract(match, ctx)  → Promise<Result>   (uses runStrategies; ctx = { signal, step })
-     parseSource(html, m) → Result | null      (paste-source mode: same parsers, no network)
-   If a platform changes its markup, URL scheme or private endpoints, update
-   only that platform's block (its constants sit at the top of the block).
-   =========================================================================== */
-
-/* ---- Shared helpers ------------------------------------------------------ */
-/** Follow a short/share link through the proxy and re-match the final URL. */
-async function resolveViaProxy(adapter, m, ctx, headers = NAV_HEADERS) {
-  const done = ctx.step('Resolving short link', 'run');
-  if (!Net.proxy.ok) { done('skip', 'needs the proxy'); return null; }
-  const r = await Net.request(m.url, { via: 'proxy', headers, signal: ctx.signal });
-  let next = null;
-  try { next = adapter.match(new URL(r.finalUrl)); } catch { /* bad URL */ }
-  if (!next || next.needsResolve) {
-    done('fail', 'no canonical link');
-    throw new ExtractError('UNSUPPORTED_URL', `Couldn't resolve this short link to a ${adapter.name} post (ended at ${hostOf(r.finalUrl) || 'nowhere'}).`, { hints: ['Open the link in your browser and paste the full address instead.'] });
-  }
-  done('ok', next.url.replace(/^https?:\/\/(www\.)?/, ''));
-  return { ...next, platform: adapter.id, resolvedFrom: m.url, prefetched: r };
-}
-
-/** Meta (Instagram + Threads) share one media schema in two dialects. */
-const MetaMedia = {
-  /* "v1"/xdt dialect: image_versions2.candidates, video_versions, carousel_media */
-  fromV1(node) {
-    if (!node || typeof node !== 'object') return [];
-    if (Array.isArray(node.carousel_media) && node.carousel_media.length) return node.carousel_media.flatMap((c) => MetaMedia.fromV1(c));
-    const cands = (node.image_versions2?.candidates || []).filter((c) => c && c.url).sort((a, b) => (b.width || 0) - (a.width || 0));
-    const W = node.original_width || cands[0]?.width, H = node.original_height || cands[0]?.height;
-    const thumb = (cands.find((c) => (c.width || 0) <= 720) || cands[0])?.url || '';
-    if (Array.isArray(node.video_versions) && node.video_versions.length) {
-      const streams = uniqBy(node.video_versions.filter((v) => v && v.url), 'url')
-        .map((v) => S({ kind: 'muxed', url: v.url, container: 'mp4', width: v.width || W, height: v.height || H, vcodec: 'h264', acodec: node.has_audio === false ? '' : 'aac', via: 'proxy' }));
-      return [Item({ type: 'video', streams, thumbnail: thumb, width: W, height: H, duration: node.video_duration || 0 })];
-    }
-    if (cands.length) {
-      const streams = uniqBy(cands, (c) => c.width || c.url).map((c) => S({ kind: 'image', url: c.url, width: c.width, height: c.height, via: 'proxy' }));
-      return [Item({ type: 'image', streams, thumbnail: thumb, width: W, height: H })];
-    }
-    return [];
-  },
-  /* Older GraphQL dialect: display_url, video_url, edge_sidecar_to_children */
-  fromGraph(node) {
-    if (!node || typeof node !== 'object') return [];
-    const kids = node.edge_sidecar_to_children?.edges?.map((e) => e.node).filter(Boolean);
-    if (kids && kids.length) return kids.flatMap((k) => MetaMedia.fromGraph(k));
-    const W = node.dimensions?.width, H = node.dimensions?.height;
-    if (node.is_video && node.video_url) {
-      return [Item({ type: 'video', thumbnail: node.display_url || '', width: W, height: H, duration: node.video_duration || 0,
-        streams: [S({ kind: 'muxed', url: node.video_url, container: 'mp4', width: W, height: H, vcodec: 'h264', acodec: node.has_audio === false ? '' : 'aac', via: 'proxy' })] })];
-    }
-    if (node.display_url) {
-      const res = (node.display_resources || []).map((r) => ({ url: r.src, width: r.config_width, height: r.config_height }));
-      const all = uniqBy([{ url: node.display_url, width: W, height: H }, ...res.sort((a, b) => (b.width || 0) - (a.width || 0))], 'url');
-      return [Item({ type: 'image', thumbnail: (res.find((r) => r.width <= 750) || all[0]).url, width: W, height: H,
-        streams: uniqBy(all, (c) => c.width || c.url).map((c) => S({ kind: 'image', url: c.url, width: c.width, height: c.height, via: 'proxy' })) })];
-    }
-    return [];
-  },
-  captionGraph(node) { return node?.edge_media_to_caption?.edges?.[0]?.node?.text || ''; },
-};
-
-/* ===========================================================================
-   §7.1 YOUTUBE
-   Pattern:  thumbnails from the video ID (no network); oEmbed for metadata;
-             then the innertube /player endpoint with a client that gets plain
-             (unsigned) stream URLs without running YouTube's player JS.
-   Muxing:   above 360p YouTube serves separate video-only and audio-only DASH
-             files, so higher qualities are merged with ffmpeg.wasm (-c copy).
-   CORS:     youtube.com sends no CORS headers; googlevideo stream URLs are
-             bound to the IP that requested them, so streams travel through the
-             same proxy, in 10 MiB ranges to avoid throttling.
-   Not done: signature/n-parameter deciphering (needs YouTube's player JS
-             executed in a sandbox; see yt-dlp's EJS solver). The yt-dlp bridge
-             covers that case when installed next to the proxy.
-   =========================================================================== */
-const YouTube = {
-  id: 'youtube', name: 'YouTube', mono: 'YT',
-  hosts: /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/i,
-  /* UPDATE HERE: mirror INNERTUBE_CLIENTS['visionos'] from yt-dlp
-     (yt_dlp/extractor/youtube/_base.py) if the player request starts failing. */
-  C: {
-    player: 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-    clientId: 101,
-    client: {
-      clientName: 'VISIONOS', clientVersion: '1.02', deviceMake: 'Apple', deviceModel: 'RealityDevice17,1',
-      osName: 'visionOS', osVersion: '26.5.23O471',
-      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
-    },
-  },
-  match(u) {
-    const host = u.hostname.toLowerCase().replace(/^(www|m|music)\./, '');
-    let id = null, kind = 'video';
-    if (host === 'youtu.be') id = u.pathname.split('/')[1];
-    else if (u.pathname === '/watch' || u.pathname === '/watch/') id = u.searchParams.get('v');
-    else {
-      const mm = u.pathname.match(/^\/(shorts|live|embed|v|e)\/([\w-]{11})/);
-      if (mm) { id = mm[2]; kind = mm[1] === 'shorts' ? 'short' : mm[1] === 'live' ? 'live' : 'video'; }
-    }
-    if (id && /^[\w-]{11}$/.test(id)) return { kind, id, url: `https://www.youtube.com/watch?v=${id}` };
-    if (/^\/(playlist|@|channel\/|c\/|user\/|results|feed)/.test(u.pathname)) return { kind: 'channel', unsupported: "Playlists, channels and search pages aren't supported. Paste a single video link." };
-    return null;
-  },
-  describe(m) { return `${{ video: 'Video', short: 'Short', live: 'Live / premiere' }[m.kind] || 'Video'} · ${m.id}`; },
-  covers(id) {
-    return [
-      { url: `https://i.ytimg.com/vi/${id}/maxresdefault.jpg`, width: 1280, height: 720, label: 'Max' },
-      { url: `https://i.ytimg.com/vi/${id}/sddefault.jpg`, width: 640, height: 480, label: 'SD' },
-      { url: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`, width: 480, height: 360, label: 'HQ' },
-    ];
-  },
-  async extract(m, ctx) {
-    return runStrategies(this, [
-      { label: 'Thumbnails from video ID', needs: 'none', run: async () => Result({ platform: 'youtube', id: m.id, url: m.url, thumbnail: `https://i.ytimg.com/vi/${m.id}/hqdefault.jpg`, covers: this.covers(m.id) }) },
-      { label: 'oEmbed metadata', needs: 'none', run: () => this.viaOEmbed(m, ctx) },
-      { label: 'Innertube player (VISIONOS client, no player JS)', needs: 'proxy', run: () => this.viaInnertube(m, ctx) },
-      { label: 'Watch page (ytInitialPlayerResponse)', needs: 'proxy', run: () => this.viaWatchPage(m, ctx) },
-      Strategies.ytdlp(),
-    ], m, ctx);
-  },
-  async viaOEmbed(m, ctx) {
-    const r = await Net.request(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(m.url)}`, { via: 'auto', type: 'json', signal: ctx.signal });
-    if (!r.ok || !r.data) throw new ExtractError(r.status === 404 ? 'NOT_FOUND' : r.status === 401 ? 'PRIVATE' : 'HTTP', `oEmbed answered HTTP ${r.status}.`);
-    return Result({ platform: 'youtube', id: m.id, url: m.url, title: r.data.title || '', author: r.data.author_name || '', thumbnail: r.data.thumbnail_url || '' });
-  },
-  async viaInnertube(m, ctx) {
-    const C = this.C;
-    const body = JSON.stringify({
-      context: { client: { ...C.client, hl: 'en', gl: 'US', timeZone: 'UTC', utcOffsetMinutes: 0 } },
-      videoId: m.id,
-      playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } },
-      contentCheckOk: true, racyCheckOk: true,
-    });
-    const r = await Net.request(C.player, {
-      method: 'POST', via: 'proxy', type: 'json', body, signal: ctx.signal,
-      headers: { 'Content-Type': 'application/json', 'User-Agent': C.client.userAgent, 'X-YouTube-Client-Name': String(C.clientId), 'X-YouTube-Client-Version': C.client.clientVersion, 'Origin': 'https://www.youtube.com' },
-    });
-    if (!r.data) throw new ExtractError(r.status === 429 ? 'RATE_LIMITED' : 'PARSE_FAILED', `Player endpoint answered HTTP ${r.status} without JSON.`);
-    return this.fromPlayerResponse(r.data, m, { 'User-Agent': C.client.userAgent });
-  },
-  async viaWatchPage(m, ctx) {
-    const r = await Net.request(`https://www.youtube.com/watch?v=${m.id}&hl=en&has_verified=1&bpctr=9999999999`, {
-      via: 'proxy', signal: ctx.signal, headers: { ...NAV_HEADERS, 'User-Agent': CONFIG.desktopUA, 'Cookie': 'SOCS=CAI; PREF=hl=en&tz=UTC' },
-    });
-    const pr = jsonAfter(r.data || '', 'ytInitialPlayerResponse = ') || jsonAfter(r.data || '', 'ytInitialPlayerResponse');
-    if (!pr) throw new ExtractError('PARSE_FAILED', 'No ytInitialPlayerResponse on the watch page.');
-    try { return this.fromPlayerResponse(pr, m, { 'User-Agent': CONFIG.desktopUA }); }
-    catch (e) {
-      const vd = pr.videoDetails;
-      if (vd && (e.code === 'PARSE_FAILED' || e.code === 'NO_MEDIA')) {
-        return Result({ platform: 'youtube', id: m.id, url: m.url, title: vd.title || '', author: vd.author || '', duration: +vd.lengthSeconds || 0, caption: vd.shortDescription || '', notes: [e.message] });
-      }
-      throw e;
-    }
-  },
-  fromPlayerResponse(pr, m, headers) {
-    const ps = pr.playabilityStatus || {};
-    if (ps.status && ps.status !== 'OK') throw this.playabilityError(ps);
-    const vd = pr.videoDetails || {}; const sd = pr.streamingData || {};
-    const list = [...(sd.formats || []).map((f) => [f, 'muxed']), ...(sd.adaptiveFormats || []).map((f) => [f, null])];
-    let ciphered = 0;
-    const hasDefaultTrack = list.some(([f]) => f.audioTrack?.audioIsDefault);
-    const streams = [];
-    for (const [f, forced] of list) {
-      if (!f.url) { if (f.signatureCipher || f.cipher) ciphered++; continue; }
-      if (f.drmFamilies || f.type === 'FORMAT_STREAM_TYPE_OTF') continue;
-      if (hasDefaultTrack && f.audioTrack && !f.audioTrack.audioIsDefault) continue; // skip dubbed / alternate-language audio
-      const { container, vcodec, acodec } = parseMime(f.mimeType);
-      const kind = forced || (vcodec && acodec ? 'muxed' : vcodec ? 'video' : 'audio');
-      streams.push(S({
-        kind, url: f.url, container: kind === 'audio' && container === 'mp4' ? 'm4a' : container, vcodec, acodec,
-        width: f.width, height: f.height, fps: f.fps, bitrate: f.averageBitrate || f.bitrate, size: +f.contentLength || 0,
-        label: f.qualityLabel || '', headers, via: 'proxy', chunked: true, itag: f.itag,
-      }));
-    }
-    if (!streams.length) {
-      const live = !!sd.hlsManifestUrl;
-      throw new ExtractError(ciphered ? 'PARSE_FAILED' : 'NO_MEDIA',
-        ciphered ? `All ${ciphered} formats are signature-protected. Deciphering them requires running YouTube's player JavaScript.` : live ? 'Only a live HLS stream is offered, which this app does not record.' : 'YouTube returned no downloadable formats.',
-        { hints: [HINTS.ytdlp] });
-    }
-    const thumbs = vd.thumbnail?.thumbnails || [];
-    return Result({
-      platform: 'youtube', id: m.id, url: m.url, title: vd.title || '', author: vd.author || '', caption: vd.shortDescription || '',
-      duration: +vd.lengthSeconds || 0, thumbnail: thumbs[thumbs.length - 1]?.url || '',
-      items: [Item({ type: 'video', streams, duration: +vd.lengthSeconds || 0 })],
-      notes: ciphered ? [`${ciphered} signature-protected formats were skipped.`] : [],
-    });
-  },
-  playabilityError(ps) {
-    const reason = [ps.reason, (ps.messages || []).join(' '), ps.errorScreen?.playerErrorMessageRenderer?.subreason?.simpleText].filter(Boolean).join(' · ') || ps.status;
-    const r = reason.toLowerCase();
-    let code = 'PARSE_FAILED';
-    if (/not a bot|unusual traffic|confirm you/.test(r)) code = 'RATE_LIMITED';
-    else if (/age|inappropriate/.test(r)) code = 'AGE_RESTRICTED';
-    else if (/private/.test(r)) code = 'PRIVATE';
-    else if (/unavailable|removed|does not exist|terminated|no longer/.test(r)) code = 'NOT_FOUND';
-    else if (ps.status === 'LOGIN_REQUIRED') code = 'LOGIN_REQUIRED';
-    else if (ps.status === 'LIVE_STREAM_OFFLINE') code = 'NO_MEDIA';
-    return new ExtractError(code, `YouTube: ${reason}`, {
-      hints: code === 'RATE_LIMITED' ? [HINTS.wait, HINTS.ytdlp] : code === 'AGE_RESTRICTED' || code === 'LOGIN_REQUIRED' ? ['This video needs a signed-in session, which this tool does not use.'] : [],
-    });
-  },
-  parseSource(html, m) {
-    const pr = jsonAfter(html, 'ytInitialPlayerResponse = ') || jsonAfter(html, 'ytInitialPlayerResponse');
-    if (!pr) return null;
-    const meta = Result({ platform: 'youtube', id: m.id, url: m.url, title: pr.videoDetails?.title || '', author: pr.videoDetails?.author || '', thumbnail: `https://i.ytimg.com/vi/${m.id}/hqdefault.jpg`, covers: this.covers(m.id) });
-    try { return mergeMeta(this.fromPlayerResponse(pr, m, null), meta); }
-    catch (e) { meta.partial = true; meta.partialReason = e; return meta; }
-  },
-};
-
-/* ===========================================================================
-   §7.2 INSTAGRAM
-   Pattern:  shortcode → numeric media_id (base64 alphabet). Then, in order:
-             (1) logged-out GraphQL "PolarisLoggedOutDesktopWWWPostRootContentQuery"
-                 (LSD token + csrftoken scraped from the homepage), as yt-dlp does;
-             (2) the /embed/captioned/ page, whose "contextJSON" carries the
-                 post's GraphQL node, as cobalt does;
-             (3) the post page's data-sjs JSON blobs and OpenGraph tags.
-   Media:    video_versions are muxed MP4 (no merge needed); carousels mix
-             images and videos.
-   CORS:     no CORS on instagram.com; CDN images send
-             Cross-Origin-Resource-Policy: same-origin, so even <img> previews
-             go through the proxy.
-   =========================================================================== */
-const IG_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-function igShortcodeToPk(code) {
-  if (code.length > 28) code = code.slice(0, -28); // private-post shortcodes carry a 28-char suffix
-  let n = 0n;
-  for (const ch of code) { const i = IG_ALPHABET.indexOf(ch); if (i < 0) return ''; n = n * 64n + BigInt(i); }
-  return n.toString();
-}
-const Instagram = {
-  id: 'instagram', name: 'Instagram', mono: 'IG',
-  hosts: /(^|\.)(instagram\.com|instagr\.am|ddinstagram\.com)$/i,
-  /* UPDATE HERE when Instagram rotates its web constants (compare yt-dlp's
-     instagram.py and cobalt's services/instagram.js). */
-  C: {
-    appId: '936619743392459',
-    asbdId: '359341',
-    docIdLoggedOut: '27130156389949648', // PolarisLoggedOutDesktopWWWPostRootContentQuery
-  },
-  match(u) {
-    const p = u.pathname;
-    // /share/... links carry an opaque code, not a shortcode: check them before
-    // the /{username}/p/{code} form, which would otherwise read "share" as a username.
-    let mm = p.match(/^\/share\/(?:(?:p|reels?|tv)\/)?([\w-]+)/i);
-    if (mm) return { kind: 'share', id: mm[1], needsResolve: true, url: `https://www.instagram.com${p.replace(/\/?$/, '/')}` };
-    mm = p.match(/^\/(?:[\w.]+\/)?(p|reels?|tv)\/([\w-]{5,})/i);
-    if (mm) return { kind: /^reel/i.test(mm[1]) ? 'reel' : mm[1] === 'tv' ? 'igtv' : 'post', id: mm[2], url: `https://www.instagram.com/p/${mm[2]}/` };
-    if (/^\/stories\//.test(p)) return { kind: 'story', unsupported: 'Stories need a logged-in session, so they are not supported.' };
-    return null;
-  },
-  describe(m) { return { post: 'Post', reel: 'Reel', igtv: 'IGTV video', share: 'Share link (resolved on analyse)' }[m.kind] + (m.needsResolve ? '' : ` · ${m.id}`); },
-  async extract(m, ctx) {
-    if (m.needsResolve) m = (await resolveViaProxy(this, m, ctx, { 'User-Agent': 'curl/8.4.0', 'Accept': '*/*' })) || m;
-    if (m.needsResolve) throw new ExtractError('PROXY_REQUIRED', 'Instagram share links can only be resolved through the proxy.', { hints: [HINTS.proxy, 'Or open the link in your browser and paste the final /p/ or /reel/ address.'], actions: ['settings'] });
-    return runStrategies(this, [
-      { label: 'Logged-out GraphQL (media_id)', needs: 'proxy', run: () => this.viaGraphQL(m, ctx) },
-      { label: 'Embed page (/embed/captioned/)', needs: 'proxy', run: () => this.viaEmbed(m, ctx) },
-      { label: 'Post page (embedded JSON, OpenGraph)', needs: 'proxy', run: () => this.viaPostPage(m, ctx) },
-      Strategies.ytdlp(),
-    ], m, ctx);
-  },
-  classify(r) {
-    if (/\/accounts\/login|\/challenge\//.test(r.finalUrl || '')) return new ExtractError('RATE_LIMITED', 'Instagram redirected the proxy to its login page.', { hints: [HINTS.wait, HINTS.paste] });
-    if (r.status === 404) return new ExtractError('NOT_FOUND', 'Instagram says this post does not exist.', { hints: [HINTS.public] });
-    if (r.status === 429) return new ExtractError('RATE_LIMITED', 'Instagram is rate-limiting the proxy (HTTP 429).', { hints: [HINTS.wait] });
-    return null;
-  },
-  async viaGraphQL(m, ctx) {
-    const home = await Net.request('https://www.instagram.com/', { via: 'proxy', headers: NAV_HEADERS, signal: ctx.signal });
-    const lsd = (home.data || '').match(/"LSD",\[\],\{"token":"([^"]+)"/)?.[1] || jsonAfter(home.data || '', 'id="__eqmc"')?.l || '';
-    const csrf = cookieValue(home.cookies, 'csrftoken');
-    const mediaId = igShortcodeToPk(m.id);
-    if (!mediaId) throw new ExtractError('UNSUPPORTED_URL', 'Unrecognised Instagram shortcode.');
-    const body = new URLSearchParams({
-      lsd, fb_api_caller_class: 'RelayModern', fb_api_req_friendly_name: 'PolarisLoggedOutDesktopWWWPostRootContentQuery',
-      server_timestamps: 'true', variables: JSON.stringify({ media_id: mediaId }), doc_id: this.C.docIdLoggedOut,
-    }).toString();
-    const r = await Net.request('https://www.instagram.com/api/graphql', {
-      method: 'POST', via: 'proxy', type: 'json', body, signal: ctx.signal,
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded', 'X-IG-App-ID': this.C.appId, 'X-ASBD-ID': this.C.asbdId, 'X-IG-WWW-Claim': '0',
-        'X-FB-Friendly-Name': 'PolarisLoggedOutDesktopWWWPostRootContentQuery', 'X-FB-LSD': lsd, 'X-CSRFToken': csrf, 'X-Requested-With': 'XMLHttpRequest',
-        'Origin': 'https://www.instagram.com', 'Referer': m.url, 'Accept': '*/*', ...(home.cookies ? { 'Cookie': home.cookies } : {}),
-      },
-    });
-    const known = this.classify(r); if (known) throw known;
-    const media = r.data?.data?.xig_polaris_media;
-    const product = media?.if_not_gated_logged_out;
-    if (!product) {
-      if (media) throw new ExtractError('LOGIN_REQUIRED', 'Instagram only shows this post to logged-in users.', { hints: [HINTS.public, HINTS.paste] });
-      throw new ExtractError('PARSE_FAILED', 'GraphQL returned no media (doc_id may have rotated).');
-    }
-    return this.fromV1(product, m);
-  },
-  async viaEmbed(m, ctx) {
-    const r = await Net.request(`https://www.instagram.com/p/${m.id}/embed/captioned/`, { via: 'proxy', headers: NAV_HEADERS, signal: ctx.signal });
-    const known = this.classify(r); if (known) throw known;
-    const res = this.parseEmbed(r.data || '', m);
-    if (!res) throw new ExtractError('PARSE_FAILED', 'The embed page had no media data.');
-    return res;
-  },
-  async viaPostPage(m, ctx) {
-    const r = await Net.request(m.url, { via: 'proxy', headers: NAV_HEADERS, signal: ctx.signal });
-    const known = this.classify(r); if (known) throw known;
-    const res = this.parseAny(r.data || '', m);
-    if (!res) throw new ExtractError('PARSE_FAILED', 'No media data in the post page.');
-    return res;
-  },
-  parseEmbed(html, m) {
-    const i = html.indexOf('"init",[],[');
-    if (i >= 0) {
-      const outer = jsonAfter(html, '"init",[],[', i - 1);
-      try {
-        const ctxJSON = outer?.contextJSON ? JSON.parse(outer.contextJSON) : null;
-        const node = ctxJSON?.gql_data?.shortcode_media || ctxJSON?.gql_data?.xdt_shortcode_media || ctxJSON?.context?.media;
-        if (node) return this.fromGraph(node, m);
-      } catch { /* fall through */ }
-    }
-    if (!/EmbeddedMedia|embed/i.test(html)) return null;
-    const doc = parseDoc(html);
-    const video = doc.querySelector('video[src]')?.getAttribute('src');
-    const img = doc.querySelector('img.EmbeddedMediaImage, .EmbeddedMedia img')?.getAttribute('src');
-    if (!video && !img) return null;
-    const caption = doc.querySelector('.Caption')?.textContent?.trim() || '';
-    const user = doc.querySelector('.UsernameText, .Username')?.textContent?.trim() || '';
-    const items = video
-      ? [Item({ type: 'video', thumbnail: img || '', streams: [S({ kind: 'muxed', url: video, container: 'mp4', via: 'proxy' })] })]
-      : [Item({ type: 'image', thumbnail: img, streams: [S({ kind: 'image', url: img, via: 'proxy' })] })];
-    return Result({ platform: 'instagram', id: m.id, url: m.url, title: firstLine(caption) || 'Instagram post', author: user ? '@' + user : '', caption, thumbnail: img || '', items, notes: ['Parsed from embed HTML (first item only).'] });
-  },
-  parseAny(html, m) {
-    const fromEmbed = this.parseEmbed(html, m);
-    if (fromEmbed) return fromEmbed;
-    const blobs = scriptJSON(html);
-    const legacy = jsonAfter(html, "window.__additionalDataLoaded('extra',") || jsonAfter(html, 'window._sharedData = ');
-    if (legacy) blobs.push({ data: legacy });
-    let node = deepFindIn(blobs, (o) => o.xig_polaris_media && o.xig_polaris_media.if_not_gated_logged_out);
-    if (node) return this.fromV1(node.xig_polaris_media.if_not_gated_logged_out, m);
-    node = deepFindIn(blobs, (o) => o.xdt_shortcode_media || o.shortcode_media);
-    if (node) return this.fromGraph(node.xdt_shortcode_media || node.shortcode_media, m);
-    node = deepFindIn(blobs, (o) => o.code === m.id && (o.video_versions || o.image_versions2 || o.carousel_media));
-    if (node) return this.fromV1(node, m);
-    const meta = metaOf(parseDoc(html));
-    if (meta.video || meta.image) {
-      const items = meta.video
-        ? [Item({ type: 'video', thumbnail: meta.image, streams: [S({ kind: 'muxed', url: meta.video, container: 'mp4', width: meta.width, height: meta.height, via: 'proxy' })] })]
-        : [Item({ type: 'image', thumbnail: meta.image, streams: [S({ kind: 'image', url: meta.image, via: 'proxy' })] })];
-      return Result({ platform: 'instagram', id: m.id, url: m.url, title: firstLine(meta.description || meta.title), caption: meta.description, thumbnail: meta.image, items, notes: ['Only OpenGraph preview tags were available (may be a reduced-size image).'] });
-    }
-    return null;
-  },
-  fromV1(node, m) {
-    const items = MetaMedia.fromV1(node);
-    if (!items.length) throw new ExtractError('NO_MEDIA', 'This post has no photos or videos.');
-    const caption = node.caption?.text || '';
-    const user = node.user?.username || node.owner?.username || '';
-    return Result({ platform: 'instagram', id: m.id, url: m.url, title: firstLine(caption) || `Instagram ${m.kind || 'post'}`, author: user ? '@' + user : '', caption,
-      thumbnail: items[0].thumbnail, duration: node.video_duration || items[0].duration || 0, items });
-  },
-  fromGraph(node, m) {
-    const items = MetaMedia.fromGraph(node);
-    if (!items.length) throw new ExtractError('NO_MEDIA', 'This post has no photos or videos.');
-    const caption = MetaMedia.captionGraph(node);
-    const user = node.owner?.username || '';
-    return Result({ platform: 'instagram', id: m.id, url: m.url, title: firstLine(caption) || `Instagram ${m.kind || 'post'}`, author: user ? '@' + user : '', caption,
-      thumbnail: items[0].thumbnail, duration: node.video_duration || 0, items });
-  },
-  parseSource(html, m) { return this.parseAny(html, m); },
-};
-
-/* ===========================================================================
-   §7.3 TIKTOK
-   Pattern:  GET /@i/video/{id} (works for photo posts too) and parse
-             <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"> →
-             __DEFAULT_SCOPE__['webapp.video-detail'].itemInfo.itemStruct
-             (older pages: SIGI_STATE.ItemModule). As cobalt does.
-   Media:    video.playAddr is TikTok's own playback stream, which carries no
-             burned-in watermark (the web player overlays the logo). bitrateInfo
-             lists other qualities/codecs; downloadAddr, when present, is the
-             watermarked "save video" file. We only choose between these
-             platform-served files and never edit pixels.
-   Cookies:  CDN URLs require the tt_chain_token cookie set by the page
-             response, plus a tiktok.com Referer. The proxy exposes Set-Cookie
-             as x-proxy-set-cookie and we replay it on media requests.
-   CORS:     oEmbed (metadata only; also resolves short links to an ID) can be
-             read directly; everything else needs the proxy.
-   =========================================================================== */
-const TikTok = {
-  id: 'tiktok', name: 'TikTok', mono: 'TT',
-  hosts: /(^|\.)tiktok\.com$/i,
-  match(u) {
-    const host = u.hostname.toLowerCase(); const p = u.pathname;
-    let mm = p.match(/^\/@([\w.-]*)\/(video|photo)\/(\d{6,})/);
-    if (mm) return { kind: mm[2], user: mm[1], id: mm[3], url: `https://www.tiktok.com/@${mm[1] || 'i'}/${mm[2]}/${mm[3]}` };
-    mm = p.match(/^\/(?:embed(?:\/v2)?|v|share\/video|player\/v1)\/(\d{6,})/);
-    if (mm) return { kind: 'video', id: mm[1], url: `https://www.tiktok.com/@i/video/${mm[1]}` };
-    if (/^(vm|vt)\.tiktok\.com$/.test(host) || /^\/t\//.test(p)) {
-      const code = p.replace(/^\/(t\/)?/, '').split('/')[0];
-      if (code) return { kind: 'short', id: code, needsResolve: true, url: /^(vm|vt)\./.test(host) ? `https://${host}/${code}/` : `https://www.tiktok.com/t/${code}/` };
-    }
-    return null;
-  },
-  describe(m) { return m.kind === 'short' ? 'Short link (resolved on analyse)' : `${m.kind === 'photo' ? 'Photo post' : 'Video'} · ${m.id}`; },
-  async extract(m, ctx) {
-    if (m.needsResolve) {
-      if (Net.proxy.ok) m = (await resolveViaProxy(this, m, ctx, { ...NAV_HEADERS, 'User-Agent': CONFIG.desktopUA })) || m;
-      else { const o = await this.viaOEmbed(m, ctx).catch(() => null); if (o?.id && /^\d+$/.test(o.id)) m = { ...m, kind: 'video', id: o.id, needsResolve: false, url: `https://www.tiktok.com/@i/video/${o.id}`, oembed: o }; }
-    }
-    return runStrategies(this, [
-      { label: 'Video page rehydration JSON', needs: 'proxy', run: () => this.viaPage(m, ctx) },
-      { label: 'oEmbed metadata (no streams)', needs: 'none', run: () => m.oembed || this.viaOEmbed(m, ctx) },
-      Strategies.ytdlp(),
-    ], m, ctx);
-  },
-  async viaPage(m, ctx) {
-    if (m.needsResolve) throw new ExtractError('UNSUPPORTED_URL', 'Short link was not resolved.');
-    let r = m.prefetched;
-    if (!r || !/__UNIVERSAL_DATA_FOR_REHYDRATION__|SIGI_STATE/.test(r.data || '')) {
-      r = await Net.request(`https://www.tiktok.com/@${m.user || 'i'}/video/${m.id}`, { via: 'proxy', signal: ctx.signal, headers: { ...NAV_HEADERS, 'User-Agent': CONFIG.desktopUA } });
-    }
-    if (r.status === 404) throw new ExtractError('NOT_FOUND', 'TikTok says this video does not exist.');
-    return this.parsePage(r.data || '', m, r.cookies || '');
-  },
-  async viaOEmbed(m, ctx) {
-    const target = m.needsResolve ? m.url : `https://www.tiktok.com/@${m.user || 'i'}/video/${m.id}`;
-    const r = await Net.request(`https://www.tiktok.com/oembed?url=${encodeURIComponent(target)}`, { via: 'auto', type: 'json', signal: ctx.signal });
-    if (!r.ok || !r.data || r.data.status_msg) throw new ExtractError(r.status === 400 || r.status === 404 ? 'NOT_FOUND' : 'HTTP', `oEmbed: ${r.data?.status_msg || 'HTTP ' + r.status}`);
-    const d = r.data;
-    return Result({ platform: 'tiktok', id: d.embed_product_id || m.id, url: m.url, title: d.title || '', author: d.author_unique_id ? '@' + d.author_unique_id : d.author_name || '', thumbnail: d.thumbnail_url || '' });
-  },
-  parsePage(html, m, cookies) {
-    let item = null;
-    const uni = jsonAfter(html, 'id="__UNIVERSAL_DATA_FOR_REHYDRATION__"');
-    const detail = uni?.__DEFAULT_SCOPE__?.['webapp.video-detail'];
-    if (detail) {
-      if (detail.statusCode && !detail.itemInfo) throw this.statusError(detail);
-      item = detail.itemInfo?.itemStruct || null;
-    }
-    if (!item) { const sigi = jsonAfter(html, 'id="SIGI_STATE"'); const mod = sigi?.ItemModule || {}; item = mod[m.id] || Object.values(mod)[0] || null; }
-    if (!item) item = deepFindIn(scriptJSON(html), (o) => o.id === m.id && o.author && (o.video || o.imagePost));
-    if (!item) throw new ExtractError('PARSE_FAILED', 'No video data in the TikTok page (TikTok may have served a captcha).', { hints: [HINTS.wait] });
-    if (item.isContentClassified) throw new ExtractError('AGE_RESTRICTED', 'TikTok marks this post as age-restricted.');
-    return this.fromItem(item, m, cookies);
-  },
-  statusError(d) {
-    const code = d.statusCode; const msg = d.statusMsg || '';
-    if (/private/i.test(msg) || code === 10216 || code === 10222) return new ExtractError('PRIVATE', 'This TikTok is private.');
-    if (/not exist|deleted|removed|unavailable/i.test(msg) || code === 10204 || code === 10217) return new ExtractError('NOT_FOUND', 'TikTok says this video is unavailable.');
-    return new ExtractError('PARSE_FAILED', `TikTok returned status ${code}${msg ? ': ' + msg : ''}.`);
-  },
-  fromItem(it, m, cookies) {
-    const headers = { 'Referer': 'https://www.tiktok.com/', ...(cookies ? { 'Cookie': cookies } : {}) };
-    const v = it.video || {}; const user = it.author?.uniqueId || (typeof it.author === 'string' ? it.author : '') || m.user || '';
-    const items = []; const images = it.imagePost?.images;
-    if (images && images.length) {
-      for (const im of images) {
-        const urls = uniqBy((im.imageURL?.urlList || []).filter(Boolean), (u) => u);
-        if (!urls.length) continue;
-        const pick = urls.find((u) => /\.jpe?g(\?|$)|format=jpe?g|-jpeg/i.test(u)) || urls[0];
-        const streams = urls.map((u) => S({ kind: 'image', url: u, width: im.imageWidth, height: im.imageHeight, container: /webp/i.test(u) ? 'webp' : /heic/i.test(u) ? 'heic' : 'jpg', headers, via: 'proxy' }));
-        streams.sort((a, b) => (b.url === pick) - (a.url === pick));
-        items.push(Item({ type: 'image', thumbnail: pick, width: im.imageWidth, height: im.imageHeight, streams }));
-      }
-    } else {
-      const streams = []; const W = v.width, H = v.height;
-      if (v.playAddr) streams.push(S({ kind: 'muxed', url: v.playAddr, container: 'mp4', width: W, height: H, vcodec: /265|hev|bytevc/i.test(v.codecType || '') ? 'h265' : 'h264', acodec: 'aac', bitrate: v.bitrate, label: 'Original stream', note: 'No burned-in watermark', headers, via: 'proxy' }));
-      for (const b of v.bitrateInfo || []) {
-        const pa = b.PlayAddr || {}; const url = (pa.UrlList || [])[0];
-        if (!url) continue;
-        const hevc = /265|hvc|hev|bytevc/i.test(b.CodecType || '');
-        streams.push(S({ kind: 'muxed', url, container: 'mp4', width: pa.Width || W, height: pa.Height || H, vcodec: hevc ? 'h265' : 'h264', acodec: 'aac', bitrate: b.Bitrate, size: +pa.DataSize || 0, label: b.GearName || '', headers, via: 'proxy' }));
-      }
-      if (v.downloadAddr && v.downloadAddr !== v.playAddr) streams.push(S({ kind: 'muxed', url: v.downloadAddr, container: 'mp4', width: W, height: H, vcodec: 'h264', acodec: 'aac', label: 'TikTok "save" file', note: 'Includes TikTok watermark', watermark: true, headers, via: 'proxy' }));
-      if (streams.length) items.push(Item({ type: 'video', thumbnail: v.cover || v.originCover || v.dynamicCover || '', width: W, height: H, duration: v.duration || 0, streams }));
-    }
-    const mu = it.music;
-    if (mu && mu.playUrl) {
-      const audio = S({ kind: 'audio', url: mu.playUrl, container: /audio_mpeg|\.mp3/i.test(mu.playUrl) ? 'mp3' : 'm4a', acodec: /audio_mpeg|\.mp3/i.test(mu.playUrl) ? 'mp3' : 'aac', label: 'Original sound', note: [mu.title, mu.authorName].filter(Boolean).join(' · '), role: 'music', headers, via: 'proxy' });
-      if (images && images.length) items.push(Item({ type: 'audio', thumbnail: mu.coverLarge || mu.coverMedium || mu.coverThumb || '', duration: mu.duration || 0, streams: [audio], label: mu.title }));
-      else if (items[0]) items[0].streams.push(audio);
-    }
-    if (!items.length) throw new ExtractError('NO_MEDIA', 'This TikTok has no downloadable media in the page data.');
-    return Result({ platform: 'tiktok', id: m.id, url: m.url, title: firstLine(it.desc) || `TikTok by @${user}`, author: user ? '@' + user : '', caption: it.desc || '',
-      thumbnail: items[0].thumbnail, duration: v.duration || 0, items, notes: cookies ? [] : ['No TikTok cookie was captured; media requests may be refused.'] });
-  },
-  parseSource(html, m) { if (m.needsResolve) return null; try { return this.parsePage(html, m, ''); } catch { return null; } },
-};
-
-/* ===========================================================================
-   §7.4 FACEBOOK
-   Pattern:  fetch the video/reel/share page with navigation-like headers and
-             read JSON-escaped fields straight from the HTML (as cobalt and fdown do):
-               browser_native_hd_url / browser_native_sd_url (muxed MP4),
-               legacy playable_url(_quality_hd), and the DASH manifest
-               (dash_manifest_xml_string / manifest_xml) for separate video and
-               audio up to 1080p+, which ffmpeg.wasm merges.
-             Pages list several videos (recommendations), so we pick the match
-             closest to the requested video ID in the source.
-   CORS:     none on facebook.com; fbcdn URLs are signed and expire.
-   =========================================================================== */
-const Facebook = {
-  id: 'facebook', name: 'Facebook', mono: 'f',
-  hosts: /(^|\.)(facebook\.com|fb\.watch|fb\.com)$/i,
-  match(u) {
-    const host = u.hostname.toLowerCase(); const p = u.pathname; let mm;
-    const www = (path) => `https://www.facebook.com${path}`;
-    if (host.endsWith('fb.watch')) { const code = p.split('/').filter(Boolean)[0]; return code ? { kind: 'short', id: code, needsResolve: true, url: `https://fb.watch/${code}/` } : null; }
-    if ((mm = p.match(/^\/reel\/(\d+)/))) return { kind: 'reel', id: mm[1], url: www(`/reel/${mm[1]}`) };
-    if ((mm = p.match(/\/videos\/(?:[^/]+\/)?(\d{5,})/))) return { kind: 'video', id: mm[1], url: www(`/watch/?v=${mm[1]}`) };
-    if (/^\/watch\/?$/.test(p) && u.searchParams.get('v')) return { kind: 'video', id: u.searchParams.get('v'), url: www(`/watch/?v=${u.searchParams.get('v')}`) };
-    if ((mm = p.match(/^\/share\/(v|r|p)\/([\w-]+)/))) return { kind: { v: 'video', r: 'reel', p: 'post' }[mm[1]], id: mm[2], share: true, url: www(`/share/${mm[1]}/${mm[2]}/`) };
-    if ((mm = p.match(/^\/(?:photo(?:\.php)?|[^/]+\/photos\/[^/]+)\/?(\d+)?/)) && (u.searchParams.get('fbid') || mm[1])) { const id = u.searchParams.get('fbid') || mm[1]; return { kind: 'photo', id, url: www(`/photo/?fbid=${id}`) }; }
-    if (/\/posts\/|\/permalink\.php|story\.php|\/groups\/[^/]+\/(?:posts|permalink)\//.test(p)) {
-      return { kind: 'post', id: u.searchParams.get('story_fbid') || p.split('/').filter(Boolean).pop(), url: www(p + u.search) };
-    }
-    return null;
-  },
-  describe(m) { return { reel: 'Reel', video: 'Video', post: 'Post', photo: 'Photo', short: 'fb.watch link (resolved on analyse)' }[m.kind] + (m.share ? ' share link' : m.needsResolve ? '' : ` · ${m.id}`); },
-  async extract(m, ctx) {
-    return runStrategies(this, [
-      { label: 'Page HTML (browser_native_*_url, DASH manifest)', needs: 'proxy', run: () => this.viaPage(m, ctx) },
-      Strategies.ytdlp(),
-    ], m, ctx);
-  },
-  async viaPage(m, ctx) {
-    const r = await Net.request(m.url, { via: 'proxy', signal: ctx.signal, headers: { ...NAV_HEADERS, 'User-Agent': CONFIG.desktopUA } });
-    if (r.status === 404) throw new ExtractError('NOT_FOUND', 'Facebook says this content does not exist.');
-    const res = this.parsePage(r.data || '', m, r.finalUrl);
-    if (!res) throw new ExtractError('PARSE_FAILED', 'No video URLs in the page.');
-    return res;
-  },
-  parsePage(html, m, finalUrl) {
-    let id = /^\d+$/.test(m.id || '') ? m.id : null;
-    if (!id && finalUrl) { try { const fm = this.match(new URL(finalUrl)); if (fm && /^\d+$/.test(fm.id || '')) id = fm.id; } catch { /* ignore */ } }
-    const anchor = id ? html.search(new RegExp(`"(?:video_id|videoId|id|top_level_post_id)":"${id}"`)) : -1;
-    const pick = (...keys) => { for (const k of keys) { const list = jsonStrings(html, k).filter((x) => isHttpURL(x.value)); if (list.length) return nearest(list, anchor).value; } return null; };
-    const streams = [];
-    const hd = pick('browser_native_hd_url', 'playable_url_quality_hd', 'hd_src');
-    const sd = pick('browser_native_sd_url', 'playable_url', 'sd_src');
-    if (hd) streams.push(S({ kind: 'muxed', url: hd, container: 'mp4', label: 'HD', vcodec: 'h264', acodec: 'aac', via: 'proxy' }));
-    if (sd && sd !== hd) streams.push(S({ kind: 'muxed', url: sd, container: 'mp4', label: 'SD', vcodec: 'h264', acodec: 'aac', via: 'proxy' }));
-    const mpds = [...jsonStrings(html, 'dash_manifest_xml_string'), ...jsonStrings(html, 'manifest_xml'), ...jsonStrings(html, 'dash_manifest')].filter((x) => /<MPD/i.test(x.value));
-    if (mpds.length) streams.push(...parseMPD(nearest(mpds, anchor).value));
-    const near = (re) => { const all = [...html.matchAll(re)]; if (!all.length) return null; const best = anchor < 0 ? all[0] : all.reduce((a, b) => (Math.abs(b.index - anchor) < Math.abs(a.index - anchor) ? b : a)); return best[1]; };
-    const durMs = near(/"playable_duration_in_ms":(\d+)/g); const durS = near(/"length_in_second":([\d.]+)/g);
-    const duration = durMs ? +durMs / 1000 : durS ? +durS : 0;
-    const doc = parseDoc(html); const meta = metaOf(doc);
-    const thumb = (jsonStrings(html, 'uri').filter((x) => /scontent|fbcdn/.test(x.value) && /preferred_thumbnail|thumbnailImage|first_frame_thumbnail/.test(html.slice(Math.max(0, x.index - 120), x.index))).map((x) => x.value)[0]) || meta.image;
-    const title = (meta.title || '').replace(/\s*\|\s*Facebook\s*$/i, '').replace(/^Facebook$/i, '');
-    if (!streams.length && meta.video) streams.push(S({ kind: 'muxed', url: meta.video, container: 'mp4', label: 'OpenGraph', via: 'proxy' }));
-    const items = [];
-    if (streams.length) items.push(Item({ type: 'video', thumbnail: thumb || '', duration, streams }));
-    else if ((m.kind === 'photo' || m.kind === 'post') && meta.image) items.push(Item({ type: 'image', thumbnail: meta.image, streams: [S({ kind: 'image', url: meta.image, via: 'proxy' })] }));
-    if (!items.length) {
-      if (/id="login_form"|\/login\/\?next=|"loginForm"/.test(html)) throw new ExtractError('LOGIN_REQUIRED', 'Facebook showed a login wall instead of the video.', { hints: [HINTS.public, HINTS.paste] });
-      return null;
-    }
-    return Result({ platform: 'facebook', id: id || m.id, url: m.url, title: firstLine(title || meta.description) || `Facebook ${m.kind}`, caption: meta.description || '', thumbnail: thumb || '', duration, items });
-  },
-  parseSource(html, m) { try { return this.parsePage(html, m, ''); } catch { return null; } },
-};
-/** DASH MPD (single-file representations with absolute BaseURL) → streams. */
-function parseMPD(xml) {
-  let doc;
-  try { doc = new DOMParser().parseFromString(xml, 'application/xml'); } catch { return []; }
-  if (doc.getElementsByTagName('parsererror').length) return [];
-  const out = [];
-  for (const rep of Array.from(doc.getElementsByTagName('Representation'))) {
-    const set = rep.parentElement;
-    const attr = (n) => rep.getAttribute(n) || set?.getAttribute(n) || '';
-    const base = rep.getElementsByTagName('BaseURL')[0]?.textContent?.trim();
-    if (!base || !isHttpURL(base)) continue;
-    const mime = attr('mimeType'); const codecs = attr('codecs');
-    const isAudio = /^audio/.test(mime) || attr('contentType') === 'audio';
-    out.push(S({
-      kind: isAudio ? 'audio' : 'video', url: base, container: isAudio ? (/webm/.test(mime) ? 'webm' : 'm4a') : (/webm/.test(mime) ? 'webm' : 'mp4'),
-      vcodec: isAudio ? '' : codecs, acodec: isAudio ? codecs : '', width: +attr('width') || undefined, height: +attr('height') || undefined,
-      bitrate: +attr('bandwidth') || 0, fps: parseFloat(attr('frameRate')) || undefined, label: attr('FBQualityLabel') || '', via: 'proxy',
-    }));
-  }
-  return out;
-}
-
-/* ===========================================================================
-   §7.5 X (TWITTER)
-   Pattern:  the public embed endpoint cdn.syndication.twimg.com/tweet-result
-             (what embedded posts use), with the token derived from the ID:
-             ((id / 1e15) * PI).toString(36) without zeros and dots
-             (react-tweet, yt-dlp, cobalt).
-   Media:    mediaDetails[].video_info.variants are muxed MP4s at several
-             bitrates (resolution is in the URL path); photos come in sizes via
-             ?name=orig|large|medium|small; animated_gif is a silent MP4.
-   CORS:     syndication and *.twimg.com are fetched directly first ("auto"),
-             falling back to the proxy if the browser blocks them.
-   =========================================================================== */
-const X = {
-  id: 'x', name: 'X', mono: 'X',
-  hosts: /(^|\.)(x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|twittpr\.com)$/i,
-  match(u) {
-    const mm = u.pathname.match(/^\/(?:i\/web\/|i\/|(\w{1,20})\/)status(?:es)?\/(\d{5,25})(?:\/(?:photo|video)\/(\d))?/);
-    if (mm) return { kind: 'post', user: mm[1] || '', id: mm[2], index: mm[3] ? +mm[3] - 1 : null, url: `https://x.com/${mm[1] || 'i'}/status/${mm[2]}` };
-    return null;
-  },
-  describe(m) { return `Post · ${m.id}${m.index != null ? ` · item ${m.index + 1}` : ''}`; },
-  token(id) { return ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, ''); },
-  async extract(m, ctx) {
-    return runStrategies(this, [
-      { label: 'Syndication embed JSON (tweet-result)', needs: 'none', run: () => this.viaSyndication(m, ctx) },
-      Strategies.ytdlp(),
-    ], m, ctx);
-  },
-  async viaSyndication(m, ctx) {
-    const url = `https://cdn.syndication.twimg.com/tweet-result?id=${m.id}&token=${this.token(m.id)}&lang=en`;
-    const r = await Net.request(url, { via: 'auto', type: 'json', signal: ctx.signal, headers: { 'Accept': 'application/json' } });
-    if (r.status === 404 || (r.ok && !r.data && !r.text)) throw new ExtractError('NOT_FOUND', 'Post not found. It may be deleted, from a protected account, or age-restricted.', { hints: [HINTS.public] });
-    if (!r.data) throw new ExtractError(r.status === 429 ? 'RATE_LIMITED' : 'PARSE_FAILED', `Syndication answered HTTP ${r.status}.`);
-    return this.fromSyndication(r.data, m);
-  },
-  fromSyndication(d, m) {
-    if (d.__typename === 'TweetTombstone') throw new ExtractError('NOT_FOUND', d.tombstone?.text?.text || 'This post is unavailable.');
-    let media = d.mediaDetails || []; const notes = [];
-    if (!media.length && d.card) media = this.parseCard(d.card);
-    if (!media.length && d.quoted_tweet?.mediaDetails?.length) { media = d.quoted_tweet.mediaDetails; notes.push('Media comes from the quoted post.'); }
-    if (!media.length) throw new ExtractError('NO_MEDIA', 'This post has no photos or videos.');
-    const items = media.map((md) => this.item(md)).filter(Boolean);
-    const text = String(d.text || '').replace(/\s*https:\/\/t\.co\/\w+\s*$/g, '').trim();
-    const user = d.user?.screen_name || m.user;
-    return Result({ platform: 'x', id: m.id, url: `https://x.com/${user || 'i'}/status/${m.id}`, title: firstLine(text) || `Post by @${user}`, author: user ? `${d.user?.name ? d.user.name + ' · ' : ''}@${user}` : '',
-      caption: text, thumbnail: items[0]?.thumbnail || '', duration: items[0]?.duration || 0, items, notes, focus: m.index });
-  },
-  item(md) {
-    const W = md.original_info?.width, H = md.original_info?.height;
-    if (md.type === 'photo') {
-      const base = md.media_url_https; if (!base) return null;
-      const ext = extFromURL(base) || 'jpg'; const stem = base.replace(/\.\w+$/, '');
-      const dims = md.sizes || {};
-      const sizes = [['orig', W, H], ['large', dims.large?.w, dims.large?.h], ['medium', dims.medium?.w, dims.medium?.h], ['small', dims.small?.w, dims.small?.h]];
-      const streams = uniqBy(sizes, (s) => s[1] ? `${s[1]}x${s[2]}` : s[0]).map(([name, w, h]) => S({ kind: 'image', url: `${stem}?format=${ext}&name=${name}`, container: ext, width: w, height: h, label: name, via: 'auto' }));
-      return Item({ type: 'image', thumbnail: `${stem}?format=${ext}&name=small`, width: W, height: H, streams });
-    }
-    const vi = md.video_info || {};
-    const streams = (vi.variants || []).filter((v) => v.content_type === 'video/mp4' && v.url).map((v) => {
-      const dim = v.url.match(/\/(\d{2,5})x(\d{2,5})\//); const u = new URL(v.url); u.searchParams.delete('tag');
-      return S({ kind: 'muxed', url: u.href, container: 'mp4', width: dim ? +dim[1] : W, height: dim ? +dim[2] : H, bitrate: v.bitrate || 0, vcodec: 'h264', acodec: md.type === 'animated_gif' ? '' : 'aac', via: 'auto' });
-    });
-    if (!streams.length) return null;
-    return Item({ type: md.type === 'animated_gif' ? 'gif' : 'video', thumbnail: md.media_url_https || '', width: W, height: H, duration: (vi.duration_millis || 0) / 1000, streams });
-  },
-  parseCard(card) {
-    try {
-      const raw = card?.binding_values?.unified_card?.string_value || card?.legacy?.binding_values?.find?.((b) => b.key === 'unified_card')?.value?.string_value;
-      const uc = raw ? JSON.parse(raw) : null;
-      const mid = uc?.component_objects?.media_1?.data?.id;
-      return mid && uc.media_entities?.[mid] ? [uc.media_entities[mid]] : [];
-    } catch { return []; }
-  },
-  parseSource(html, m) {
-    const t = html.trim();
-    if (t.startsWith('{')) { try { return this.fromSyndication(JSON.parse(t), m); } catch { return null; } }
-    return null;
-  },
-};
-
-/* ===========================================================================
-   §7.6 THREADS
-   Pattern:  the public post page embeds Relay data in
-             <script type="application/json" data-sjs> blobs; the post object
-             (code === shortcode) uses Instagram's v1 media schema
-             (image_versions2, video_versions, carousel_media). Fallback: the
-             /embed page's plain <video>/<img> tags, then OpenGraph.
-             threads.net redirects to threads.com; the proxy follows it.
-   CORS:     none; media on Instagram's CDN (same CORP rules as Instagram).
-   Note:     yt-dlp has no Threads extractor, so there is no bridge fallback.
-   =========================================================================== */
-const Threads = {
-  id: 'threads', name: 'Threads', mono: '@',
-  hosts: /(^|\.)threads\.(net|com)$/i,
-  match(u) {
-    let mm = u.pathname.match(/^\/@([\w.]+)\/post\/([\w-]+)/);
-    if (mm) return { kind: 'post', user: mm[1], id: mm[2], url: `https://www.threads.com/@${mm[1]}/post/${mm[2]}` };
-    mm = u.pathname.match(/^\/t\/([\w-]+)/);
-    if (mm) return { kind: 'post', user: '', id: mm[1], url: `https://www.threads.com/t/${mm[1]}` };
-    return null;
-  },
-  describe(m) { return `Post · ${m.id}`; },
-  async extract(m, ctx) {
-    return runStrategies(this, [
-      { label: 'Post page (data-sjs Relay JSON)', needs: 'proxy', run: () => this.viaPage(m, ctx) },
-      { label: 'Embed page (/embed)', needs: 'proxy', run: () => this.viaEmbed(m, ctx) },
-    ], m, ctx);
-  },
-  async viaPage(m, ctx) {
-    const r = await Net.request(m.url, { via: 'proxy', signal: ctx.signal, headers: { ...NAV_HEADERS, 'User-Agent': CONFIG.desktopUA } });
-    if (r.status === 404) throw new ExtractError('NOT_FOUND', 'Threads says this post does not exist.');
-    const um = (r.finalUrl || '').match(/\/@([\w.]+)\/post\//); if (um && !m.user) m.user = um[1];
-    const res = this.parsePage(r.data || '', m);
-    if (!res) throw new ExtractError('PARSE_FAILED', 'No post data in the page.');
-    return res;
-  },
-  async viaEmbed(m, ctx) {
-    if (!m.user) throw new ExtractError('PARSE_FAILED', 'The embed page needs the username, which this link does not include.');
-    const r = await Net.request(`https://www.threads.com/@${m.user}/post/${m.id}/embed`, { via: 'proxy', signal: ctx.signal, headers: { ...NAV_HEADERS, 'User-Agent': CONFIG.desktopUA } });
-    const res = this.parseEmbed(r.data || '', m);
-    if (!res) throw new ExtractError('PARSE_FAILED', 'No media tags in the embed page.');
-    return res;
-  },
-  parsePage(html, m) {
-    const blobs = scriptJSON(html);
-    let post = deepFindIn(blobs, (o) => o.code === m.id && (o.image_versions2 || o.video_versions || o.carousel_media || o.media_type != null));
-    if (!post) { const ti = deepFindIn(blobs, (o) => Array.isArray(o.thread_items) && o.thread_items[0]?.post); post = ti?.thread_items[0]?.post || null; }
-    if (post) {
-      const items = MetaMedia.fromV1(post);
-      const caption = post.caption?.text || post.text_post_app_info?.text_fragments?.fragments?.map((f) => f.plaintext).join('') || '';
-      const user = post.user?.username || m.user || '';
-      if (!items.length) throw new ExtractError('NO_MEDIA', 'This thread is text-only. It has no photos or videos.');
-      return Result({ platform: 'threads', id: m.id, url: m.url, title: firstLine(caption) || `Thread by @${user}`, author: user ? '@' + user : '', caption, thumbnail: items[0].thumbnail, duration: items[0].duration || 0, items });
-    }
-    const embed = this.parseEmbed(html, m);
-    if (embed) return embed;
-    const meta = metaOf(parseDoc(html));
-    if (meta.image && !/profile_pic|t51\.2885-19/.test(meta.image)) {
-      return Result({ platform: 'threads', id: m.id, url: m.url, title: firstLine(meta.description || meta.title), caption: meta.description, thumbnail: meta.image,
-        items: [Item({ type: 'image', thumbnail: meta.image, streams: [S({ kind: 'image', url: meta.image, via: 'proxy' })] })], notes: ['Only the OpenGraph preview image was available.'] });
-    }
-    return null;
-  },
-  parseEmbed(html, m) {
-    if (!/<video|<img/i.test(html)) return null;
-    const doc = parseDoc(html);
-    const isMedia = (src) => src && /cdninstagram|fbcdn/.test(src) && !/t51\.2885-19|profile_pic|s150x150/.test(src);
-    const videos = uniqBy($$('video', doc).map((v) => ({ src: v.getAttribute('src') || v.querySelector('source')?.getAttribute('src'), poster: v.getAttribute('poster') })).filter((v) => isMedia(v.src)), 'src');
-    const imgs = uniqBy($$('img', doc).map((i) => i.getAttribute('src')).filter(isMedia), (x) => x);
-    if (!videos.length && !imgs.length) return null;
-    const items = [
-      ...videos.map((v) => Item({ type: 'video', thumbnail: v.poster || '', streams: [S({ kind: 'muxed', url: v.src, container: 'mp4', via: 'proxy' })] })),
-      ...imgs.filter((src) => !videos.some((v) => v.poster === src)).map((src) => Item({ type: 'image', thumbnail: src, streams: [S({ kind: 'image', url: src, via: 'proxy' })] })),
-    ];
-    const caption = doc.querySelector('.BodyTextContainer, [class*="BodyText"]')?.textContent?.trim() || '';
-    return Result({ platform: 'threads', id: m.id, url: m.url, title: firstLine(caption) || 'Threads post', author: m.user ? '@' + m.user : '', caption, thumbnail: items[0].thumbnail, items, notes: ['Parsed from embed HTML.'] });
-  },
-  parseSource(html, m) { try { return this.parsePage(html, m); } catch { return null; } },
-};
-
-/* ===========================================================================
-   §7.7 DIRECT FILE: a plain link to a media file (handy for testing too)
-   =========================================================================== */
-const MEDIA_EXT = { mp4: 'video', webm: 'video', mov: 'video', m4v: 'video', mkv: 'video', m4a: 'audio', mp3: 'audio', ogg: 'audio', opus: 'audio', wav: 'audio', flac: 'audio', aac: 'audio', jpg: 'image', jpeg: 'image', png: 'image', webp: 'image', gif: 'image', avif: 'image' };
-const Direct = {
-  id: 'direct', name: 'Direct file', mono: '↓', hosts: null,
-  match(u) {
-    const ext = extFromURL(u.href);
-    if (!MEDIA_EXT[ext] || !/^https?:$/.test(u.protocol)) return null;
-    return { kind: MEDIA_EXT[ext], id: decodeURIComponent(u.pathname.split('/').pop() || 'file'), url: u.href, ext };
-  },
-  describe(m) { return `${m.kind[0].toUpperCase() + m.kind.slice(1)} file · .${m.ext}`; },
-  async extract(m) {
-    const kind = m.kind === 'image' ? 'image' : m.kind === 'audio' ? 'audio' : 'muxed';
-    const s = S({ kind, url: m.url, container: m.ext, vcodec: kind === 'muxed' ? '?' : '', acodec: kind === 'image' ? '' : '?', via: 'auto' });
-    return Result({ platform: 'direct', id: m.id, url: m.url, title: m.id, thumbnail: kind === 'image' ? m.url : '', items: [Item({ type: m.kind, thumbnail: kind === 'image' ? m.url : '', streams: [s] })], strategy: 'Direct link' });
-  },
-  parseSource: null,
-};
-
-/* ===========================================================================
    §8 DETECTION
    =========================================================================== */
-const ADAPTERS = [YouTube, Instagram, TikTok, Facebook, X, Threads, Direct];
+const ADAPTERS = window.ExtractorAdapters.list;
 const PLATFORM_BY_ID = Object.fromEntries(ADAPTERS.map((a) => [a.id, a]));
-/** Thumbnails from these platforms need the proxy even for <img> (CORP / hotlink rules). */
-const PROXY_THUMBS = new Set(['instagram', 'threads', 'facebook', 'tiktok']);
+const adapterProxiesThumbs = (id) => PLATFORM_BY_ID[id]?.cors?.thumbs === 'proxy';
+const _bareHostsPattern = ADAPTERS.flatMap((a) => a.bareHosts || [])
+  .map((host) => host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  .join('|');
 
 function findURL(text) {
   if (!text) return null;
   const t = String(text).trim();
   const m = t.match(/https?:\/\/[^\s<>"'`]+/i);
   if (m) return m[0].replace(/[),.;!?\]]+$/, '');
-  const b = t.match(/\b((?:www\.|m\.|vm\.|vt\.|mobile\.|web\.)?(?:youtube\.com|youtu\.be|instagram\.com|tiktok\.com|facebook\.com|fb\.watch|x\.com|twitter\.com|threads\.(?:net|com))\/[^\s<>"'`]*)/i);
-  return b ? 'https://' + b[1].replace(/[),.;!?\]]+$/, '') : null;
+  if (_bareHostsPattern) {
+    const b = t.match(new RegExp(`\\b((?:www\\.|m\\.|vm\\.|vt\\.|mobile\\.|web\\.)?(?:${_bareHostsPattern})\\/[^\\s<>"'\`]*)`, 'i'));
+    if (b) return 'https://' + b[1].replace(/[),.;!?\]]+$/, '');
+  }
+  return null;
 }
 function detect(text) {
   const raw = findURL(text);
@@ -2238,9 +1488,6 @@ function detect(text) {
   }
   return { status: 'unknown', url: u.href };
 }
-</script>
-<script>
-'use strict';
 /* ===========================================================================
    §9 OPTIONS PLANNER
    Turns an item's streams into choices. Each choice has a primary key (chip
@@ -2354,7 +1601,7 @@ function imageChoices(item, result) {
     if (item?.thumbnail) covers.push({ url: item.thumbnail, label: 'Cover' });
     else if (result.thumbnail) covers.push({ url: result.thumbnail, label: 'Cover' });
     const headers = item?.streams?.find((s) => s.headers)?.headers || null;
-    sources = uniqBy(covers.filter((c) => isHttpURL(c.url)), 'url').map((c) => S({ kind: 'image', url: c.url, width: c.width, height: c.height, label: c.label, headers, via: PROXY_THUMBS.has(result.platform) ? 'proxy' : 'auto' }));
+    sources = uniqBy(covers.filter((c) => isHttpURL(c.url)), 'url').map((c) => S({ kind: 'image', url: c.url, width: c.width, height: c.height, label: c.label, headers, via: adapterProxiesThumbs(result.platform) ? 'proxy' : 'auto' }));
   }
   sources = uniqBy(sources, (s) => (s.width && s.height ? `${s.width}x${s.height}` : s.url));
   const out = [];
@@ -2614,8 +1861,8 @@ function renderDetection(det) {
     b.setAttribute('aria-hidden', 'true');
     ui.hint.replaceChildren();
     if (ok) {
-      const needsProxy = !['x', 'direct'].includes(a.id) && !Net.proxy.ok;
-      ui.hint.append(h('strong', { text: a.name }), ` · ${a.describe(det.match)}`, needsProxy ? h('span', { class: 'tag warn', text: a.id === 'youtube' ? 'metadata only without proxy' : 'needs proxy', style: { 'margin-left': '4px' } }) : '');
+      const noProxyLabel = !Net.proxy.ok ? a.cors?.noProxyLabel : null;
+      ui.hint.append(h('strong', { text: a.name }), ` · ${a.describe(det.match)}`, noProxyLabel ? h('span', { class: 'tag warn', text: noProxyLabel, style: { 'margin-left': '4px' } }) : '');
       if (state.phase === 'idle' || state.phase === 'identified') setPhase('identified');
     } else { ui.hint.classList.add('warn'); ui.hint.textContent = det.reason; if (state.phase === 'identified') setPhase('idle'); }
   } else {
@@ -2688,9 +1935,9 @@ function renderSkeleton(det) {
 /* ---- Result ---------------------------------------------------------------- */
 function thumbURL(url, r) {
   if (!url || !isHttpURL(url)) return '';
-  if (PROXY_THUMBS.has(r.platform) && Net.proxy.ok && !Net.proxy.template) {
-    // TikTok's CDN wants the same Referer + cookie as the media streams.
-    const headers = r.platform === 'tiktok' ? (r.items.flatMap((i) => i.streams).find((s) => s.headers)?.headers || { Referer: 'https://www.tiktok.com/' }) : null;
+  const adapter = PLATFORM_BY_ID[r.platform];
+  if (adapter?.cors?.thumbs === 'proxy' && Net.proxy.ok && !Net.proxy.template) {
+    const headers = adapter.thumbHeaders ? adapter.thumbHeaders(r) : null;
     return Net.proxify(url, { headers });
   }
   return url;
@@ -2720,7 +1967,7 @@ function fillMedia() {
   const r = state.result; const item = r.items[state.focus];
   const frame = h('div', { class: 'media-frame' });
   const w = item?.width || item?.streams?.find((s) => s.width)?.width; const hgt = item?.height || item?.streams?.find((s) => s.height)?.height;
-  frame.style.setProperty('--ar', w && hgt ? `${w}/${hgt}` : r.platform === 'tiktok' ? '9/16' : '16/10');
+  frame.style.setProperty('--ar', w && hgt ? `${w}/${hgt}` : (PLATFORM_BY_ID[r.platform]?.defaultAspect || '16/10'));
   const thumb = thumbURL(item?.thumbnail || r.thumbnail, r);
   if (thumb) { const img = h('img', { src: thumb, alt: item ? `${TYPE_LABEL[item.type]} preview` : 'Thumbnail', decoding: 'async', referrerpolicy: 'no-referrer' }); img.addEventListener('error', () => img.replaceWith(placeholder(item?.type)), { once: true }); frame.append(img); }
   else frame.append(placeholder(item?.type));
@@ -3128,7 +2375,7 @@ function init() {
 }
 
 /* Test / debugging handle (no side effects) */
-window.MediaExtractor = { version: APP_VERSION, ADAPTERS, detect, findURL, planOptions, videoChoices, audioChoices, imageChoices, Net, FFmpeg, runRecipe, Job, makeZip, crc32, parseMPD, igShortcodeToPk, convertImage, MetaMedia, ExtractError, state };
+window.MediaExtractor = { version: APP_VERSION, ADAPTERS, detect, findURL, planOptions, videoChoices, audioChoices, imageChoices, Net, FFmpeg, runRecipe, Job, makeZip, crc32, parseMPD: PLATFORM_BY_ID.facebook?.parseMPD, igShortcodeToPk: PLATFORM_BY_ID.instagram?.shortcodeToPk, convertImage, MetaMedia: window.ExtractorCore.MetaMedia, ExtractError, state };
 init();
 </script>
 </body>

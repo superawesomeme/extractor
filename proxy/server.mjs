@@ -29,9 +29,10 @@
  *   GET /proxy/ytdlp?url=... → `yt-dlp -J` output, if yt-dlp is on PATH
  */
 import http from 'node:http';
-import { createReadStream } from 'node:fs';
+import { createReadStream, readdirSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,18 +44,27 @@ const PORT = Number(args.port ?? process.env.PORT ?? 8787);
 const HOST = String(args.host ?? process.env.HOST ?? '127.0.0.1');
 const ALLOW_ANY = Boolean(args['allow-any']);
 
-/* Hosts the proxy may contact (suffix match). Keeps it from being an open proxy. */
-export const ALLOWED_SUFFIXES = [
-  // Instagram / Threads / Facebook (Meta CDN)
-  'instagram.com', 'cdninstagram.com', 'threads.net', 'threads.com', 'facebook.com', 'fb.watch', 'fb.com', 'fbcdn.net', 'fbsbx.com',
-  // TikTok
-  'tiktok.com', 'tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokcdn-eu.com', 'tiktokv.com', 'tiktokv.us', 'tiktokv.eu', 'ibyteimg.com', 'byteoversea.com', 'muscdn.com', 'ttwstatic.com',
-  // X
-  'x.com', 'twitter.com', 'twimg.com', 't.co',
-  // YouTube
-  'youtube.com', 'youtu.be', 'youtube-nocookie.com', 'ytimg.com', 'googlevideo.com', 'ggpht.com', 'googleusercontent.com',
-  ...String(args.allow || process.env.PROXY_ALLOW || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
-];
+function loadAdapterProxyHosts() {
+  const adaptersDir = path.join(ROOT, 'adapters');
+  const req = createRequire(import.meta.url);
+  const hosts = [];
+  for (const file of readdirSync(adaptersDir).filter((f) => f.endsWith('.js') && f !== 'shared.js').sort()) {
+    const mod = req(path.join(adaptersDir, file));
+    for (const host of mod?.proxyHosts || []) {
+      const normalized = String(host).trim().toLowerCase();
+      if (normalized) hosts.push(normalized);
+    }
+  }
+  return [...new Set(hosts)];
+}
+
+const cliExtraHosts = String(args.allow || process.env.PROXY_ALLOW || '')
+  .split(',')
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+
+/* Hosts the proxy may contact (suffix match), derived from adapters/*.js plus --allow / PROXY_ALLOW. */
+export const ALLOWED_SUFFIXES = [...new Set([...loadAdapterProxyHosts(), ...cliExtraHosts])];
 const EXPLICIT = new Set(ALLOWED_SUFFIXES);
 /* Loopback, private, link-local and cloud-metadata hosts. Refused even with
    --allow-any unless named explicitly with --allow (e.g. for local testing). */
@@ -212,20 +222,25 @@ function handleYtdlp(res, u) {
 }
 
 const STATIC_TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.wasm': 'application/wasm', '.json': 'application/json', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.md': 'text/markdown; charset=utf-8' };
+const INDEX_FILE = path.join(ROOT, 'index.html');
+const ADAPTERS_DIR = path.join(ROOT, 'adapters') + path.sep;
+const VENDOR_DIR = path.join(ROOT, 'vendor') + path.sep;
 async function handleStatic(req, res, u) {
-  let rel = decodeURIComponent(u.pathname);
+  let rel;
+  try { rel = decodeURIComponent(u.pathname); } catch { return sendJSON(res, 400, { error: 'bad_request' }); }
   if (rel === '/' || rel === '') rel = '/index.html';
-  // Only the app and an optional vendored ffmpeg core are served; nothing else in the repo.
-  if (rel !== '/index.html' && !rel.startsWith('/vendor/')) return sendJSON(res, 404, { error: 'not_found' });
   const file = path.resolve(ROOT, '.' + rel);
   if (!file.startsWith(path.join(ROOT, path.sep)) || file.includes('\0')) return sendJSON(res, 403, { error: 'forbidden' });
+  // Only the app, platform adapters, and an optional vendored ffmpeg core are served; nothing else in the repo.
+  const allowed = file === INDEX_FILE || (file.startsWith(ADAPTERS_DIR) && file.endsWith('.js')) || file.startsWith(VENDOR_DIR);
+  if (!allowed) return sendJSON(res, 404, { error: 'not_found' });
   let st;
   try { st = await stat(file); } catch { return sendJSON(res, 404, { error: 'not_found' }); }
   if (!st.isFile()) return sendJSON(res, 404, { error: 'not_found' });
   res.writeHead(200, {
     'content-type': STATIC_TYPES[path.extname(file)] || 'application/octet-stream',
     'content-length': st.size,
-    'cache-control': rel === '/index.html' ? 'no-cache' : 'public, max-age=86400',
+    'cache-control': (file === INDEX_FILE || file.startsWith(ADAPTERS_DIR)) ? 'no-cache' : 'public, max-age=86400',
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
   });
