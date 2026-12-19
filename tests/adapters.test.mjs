@@ -362,7 +362,7 @@ test('proxy/server.mjs serves index.html and adapters/*.js and blocks path trave
   }
 });
 
-test('index.html has no hardcoded platform adapter leaks', () => {
+test('index.html has no hardcoded platform adapter leaks or inlined processing code', () => {
   const html = readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   for (const forbidden of [
     'PROXY_THUMBS',
@@ -375,6 +375,10 @@ test('index.html has no hardcoded platform adapter leaks', () => {
     'const Twitter =',
     'const Threads =',
     'const Direct =',
+    'function ffWorkerMain',
+    'const FFmpeg =',
+    'function makeZip',
+    'async function convertImage',
   ]) {
     assert.ok(!html.includes(forbidden), `index.html still contains ${forbidden}`);
   }

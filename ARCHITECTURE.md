@@ -193,3 +193,44 @@ Every adapter uses a zero-dependency UMD/IIFE wrapper:
 2. Add `<script src="adapters/<id>.js"></script>` in `index.html` **before** `adapters/direct.js`.
 3. Add its `proxyHosts` to `ALLOWED_SUFFIXES` in `proxy/worker.js` (`proxy/server.mjs` auto-discovers it on startup).
 4. Add unit/fixture cases to `tests/adapters.test.mjs` and run `node --test tests/adapters.test.mjs`.
+
+---
+
+## 5. Client-Side Processing Module & Graceful Fallbacks
+
+All post-processing lives outside `index.html` in two zero-build, dual-environment UMD scripts (preserving `file://` compatibility and enabling Node unit tests):
+
+- [`lib/zip.js`](lib/zip.js) (`window.ExtractorZip`): ~2 KB STORE-only ZIP32 writer (`crc32`, `makeZip`, `makeZipBytes`, `ZIP32_MAX_BYTES`). Avoids `JSZip`/`fflate` because media formats are already compressed. Deduplicates colliding names and throws `RangeError` above 4 GiB.
+- [`lib/processor.js`](lib/processor.js) (`window.ExtractorProcessor`): exports `LIBRARY_DECISIONS`, `detectCapabilities`, `isMultiThreadedUrl`, `buildFFmpegArgs`, `buildFallbackPlan`, `FFmpeg`, `convertImage`, `Job`, `ffStage`, `stagesFor`, and `runRecipe`.
+
+### Capability Probing & Core Resolution
+
+1. **`detectCapabilities(env)`** probes `WebAssembly`, `Worker`, `Blob`/`URL.createObjectURL`, `crossOriginIsolated`, `SharedArrayBuffer`, `OffscreenCanvas`, `document`, `createImageBitmap`, `caches`, and `isSecureContext` without throwing in restricted tabs or Node.
+2. **Header-free default:** `ffmpegSingleThread` requires only `WebAssembly && Worker && Blob`. Multi-threaded `@ffmpeg/core-mt` (`ffmpegMultiThread`) additionally requires `crossOriginIsolated && SharedArrayBuffer` (`COOP: same-origin` + `COEP: require-corp`). Those headers are intentionally **off by default** in [`proxy/server.mjs`](proxy/server.mjs) because COEP breaks non-CORP thumbnails and popup/bookmarklet flows; opt in via `node proxy/server.mjs --coop-coep`.
+3. **Auto-downgrade of `core-mt` URLs:** If a user sets a custom `core-mt` / `ffmpeg-core.worker.js` URL in Settings when `!crossOriginIsolated`, `FFmpeg.resolveCandidates()` skips it, records a notice in `FFmpeg.lastNotice`, and falls through to single-threaded candidates.
+4. **Candidate order (hybrid local + multi-CDN):**
+   1. Custom URL from Settings (if compatible with current isolation state).
+   2. Local `./vendor/ffmpeg/` (via `HEAD` on `http://`/`https://`; populated with `node scripts/vendor-ffmpeg.mjs`, gitignored).
+   3. Primary CDN `https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd/`.
+   4. Fallback CDN `https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd/`.
+   Assets are cached in Cache Storage (`mx-ffmpeg-core-0.12.10`) and run inside an inline same-origin Blob Worker (`ffWorkerMain`), replacing `@ffmpeg/ffmpeg`'s cross-origin ES-module worker.
+
+### Watermark Handling
+
+- **Source-level first (0 KB, lossless):** Adapters prefer un-watermarked playback streams (e.g., TikTok `playAddr` over `downloadAddr`, flagging watermarked alternates with `watermark: true`).
+- **Optional `clean` recipe:** When only a watermarked source exists, `buildFFmpegArgs` supports explicit opt-in `mode: 'crop'` (`top`/`bottom`/`left`/`right` non-negative integers) or `mode: 'delogo'` (`x`/`y`/`w`/`h` with positive `w`/`h`), validating bounds and re-encoding video with `libx264 -crf 20 -preset fast` while stream-copying audio (`-c:a copy`).
+
+### Graceful Fallback Matrix
+
+When `FFmpeg.load()`, `FFmpeg.run()`, or `convertImage()` fails (missing WebAssembly/Worker, CSP-blocked Blob worker, unreachable CDNs, or undecodable image), `runRecipe` reuses already-fetched bytes (`prefetched`) so the user never re-downloads media. Callers can either pass `{ autoFallback: true }` or display the 1-click accent action button in `showError` (`err.fallback` + `actions: ['fallback', 'settings']`):
+
+| Failed Recipe | Fallback Action (`err.fallback.recipe`) | Output & Local Command |
+| --- | --- | --- |
+| `mux` | `op: 'mux-fallback-zip'` | STORE ZIP containing separate video, audio, and `README-merge.txt` with exact `ffmpeg -i ... -c copy` command |
+| `audio` | `op: 'download'` | Original audio stream (if `source.kind === 'audio'`) or original video + local `ffmpeg -vn` command |
+| `gif` | `op: 'download'` | Original video + local `ffmpeg` two-pass palettegen command |
+| `clean` | `op: 'download'` | Original video + local `ffmpeg` `crop`/`delogo` command |
+| `image` (convert) | `op: 'image'` (`format: 'original'`) | Original unmodified image bytes (zero re-fetch) |
+
+Image conversion also degrades internally across browser APIs: `createImageBitmap` → `<img>` Blob URL decode, and `OffscreenCanvas` → `<canvas>`.
+

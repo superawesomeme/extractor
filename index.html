@@ -11,10 +11,11 @@
 <!--
   MEDIA EXTRACTOR: modular zero-build app
   =======================================
-  Markup, styles, core runtime, options planner, job runner and UI live here.
-  Platform adapters live in adapters/*.js (one classic UMD script per platform,
-  working over both http:// and file://). The optional proxy lives in
-  proxy/server.mjs (Node, zero dependencies) or proxy/worker.js (Cloudflare Worker).
+  Markup, styles, core runtime, options planner and UI live here.
+  Client-side processing lives in lib/zip.js and lib/processor.js; platform
+  adapters live in adapters/*.js (classic UMD scripts working over both http://
+  and file://). The optional proxy lives in proxy/server.mjs (Node, zero
+  dependencies) or proxy/worker.js (Cloudflare Worker).
   See ARCHITECTURE.md and README.md.
 
   Map of the script blocks (search for the banner text to jump):
@@ -23,13 +24,13 @@
     §2  ERRORS                     ExtractError + recovery hints
     §3  SETTINGS                   localStorage-backed user settings
     §4  NET                        direct vs proxy transport, binary fetch with progress
-    §5  PROCESSING                 ffmpeg.wasm engine, image conversion, ZIP writer
+    §5  PROCESSING                 loaded from lib/zip.js and lib/processor.js
     §6  MEDIA MODEL                Stream / Item / Result constructors, strategy runner
     §7  ADAPTERS                   loaded from adapters/*.js (shared, youtube, instagram,
                                    tiktok, facebook, x, threads, direct)
     §8  DETECTION                  URL sniffing and adapter registry
     §9  OPTIONS PLANNER            turns streams into the choices shown in the UI
-    §10 JOB RUNNER                 executes a chosen recipe with staged progress
+    §10 JOB RUNNER                 provided by lib/processor.js (Job, stagesFor, runRecipe)
     §11 UI                         state machine and rendering
 -->
 <style>
@@ -637,10 +638,12 @@ const CONFIG = {
          thumbnails without CORP headers and the bookmarklet/popup flow.
        - We do NOT use the @ffmpeg/ffmpeg wrapper: it spawns an ES-module worker
          from its own URL, and browsers refuse cross-origin worker scripts. A
-         40-line equivalent worker is inlined below (§5) and started from a
-         Blob URL, which is same-origin by construction. */
+         ~55-line equivalent worker lives in lib/processor.js and is started from
+         a Blob URL, which is same-origin by construction.
+       - Multi-CDN fallback: tries ./vendor/ffmpeg/ first, then jsDelivr, then unpkg. */
     version: '0.12.10',
     cdnBase: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd/',
+    cdnFallbacks: ['https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd/'],
     localBase: './vendor/ffmpeg/',
     wasmBytes: 32232419,              // uncompressed size, for progress when the CDN gzips
     cacheName: 'mx-ffmpeg-core-0.12.10',
@@ -1121,214 +1124,8 @@ function concatBytes(chunks, total) {
 }
 
 /* ===========================================================================
-   §5 PROCESSING
+   §5 PROCESSING — loaded from lib/zip.js and lib/processor.js below.
    =========================================================================== */
-
-/* ---- 5a. ffmpeg.wasm engine ----------------------------------------------
-   Equivalent of @ffmpeg/ffmpeg's worker.js (0.12.x), inlined. Runs as a classic
-   worker from a Blob URL: importScripts() loads the UMD core (also a Blob URL,
-   pre-fetched with progress and cached), and the core finds the wasm through the
-   "#base64(JSON)" hash convention its _locateFile understands. */
-function ffWorkerMain() {
-  let core = null;
-  self.onmessage = async ({ data: { id, type, payload } }) => {
-    try {
-      let result = true; const transfer = [];
-      switch (type) {
-        case 'load':
-          importScripts(payload.coreURL);
-          core = await self.createFFmpegCore({
-            mainScriptUrlOrBlob: payload.coreURL + '#' + btoa(JSON.stringify({ wasmURL: payload.wasmURL, workerURL: '' })),
-          });
-          core.setLogger((d) => self.postMessage({ type: 'log', payload: d }));
-          core.setProgress((d) => self.postMessage({ type: 'progress', payload: d }));
-          break;
-        case 'exec':
-          core.setTimeout(-1); core.exec(...payload.args); result = core.ret; core.reset(); break;
-        case 'write':
-          core.FS.writeFile(payload.path, payload.data); break;
-        case 'read':
-          result = core.FS.readFile(payload.path); transfer.push(result.buffer); break;
-        case 'unlink':
-          try { core.FS.unlink(payload.path); } catch (e) { /* already gone */ } break;
-        default: throw new Error('unknown message ' + type);
-      }
-      self.postMessage({ id, type: 'result', payload: result }, transfer);
-    } catch (e) {
-      self.postMessage({ id, type: 'error', payload: String((e && e.message) || e) });
-    }
-  };
-}
-
-const FFmpeg = {
-  worker: null, ready: false, loading: null, seq: 0, pending: new Map(),
-  assets: null, onLog: null, onProgress: null,
-
-  async resolveBase() {
-    const custom = Settings.data.ffmpegBase?.trim();
-    if (custom) return custom.endsWith('/') ? custom : custom + '/';
-    if (/^https?:$/.test(location.protocol)) {
-      try { const r = await fetch(CONFIG.ffmpeg.localBase + 'ffmpeg-core.js', { method: 'HEAD', cache: 'no-store' }); if (r.ok) return CONFIG.ffmpeg.localBase; } catch { /* no local copy */ }
-    }
-    return CONFIG.ffmpeg.cdnBase;
-  },
-
-  async fetchAsset(url, type, onProgress, expected = 0) {
-    let cache = null;
-    try { if (window.caches && isSecureContext) cache = await caches.open(CONFIG.ffmpeg.cacheName); } catch { /* unavailable */ }
-    const abs = new URL(url, location.href).href;
-    const hit = cache && await cache.match(abs).catch(() => null);
-    if (hit) { const b = await hit.blob(); onProgress(1); return URL.createObjectURL(new Blob([b], { type })); }
-    const res = await fetch(abs);
-    if (!res.ok) throw new Error(`HTTP ${res.status} while downloading ${abs}`);
-    const total = Math.max(expected, +res.headers.get('content-length') || 0);
-    const data = await readAll(res, total, (p) => onProgress(isNaN(p) ? 0 : p));
-    const blob = new Blob([data], { type });
-    if (cache) cache.put(abs, new Response(blob, { headers: { 'content-type': type } })).catch(() => {});
-    return URL.createObjectURL(blob);
-  },
-
-  async load(onProgress = () => {}) {
-    if (this.ready) { onProgress(1); return; }
-    if (this.loading) return this.loading;
-    this.loading = (async () => {
-      if (!this.assets) {
-        const base = await this.resolveBase();
-        let pj = 0, pw = 0; const report = () => onProgress(0.02 * pj + 0.98 * pw);
-        const [coreURL, wasmURL] = await Promise.all([
-          this.fetchAsset(base + 'ffmpeg-core.js', 'text/javascript', (p) => { pj = p; report(); }),
-          this.fetchAsset(base + 'ffmpeg-core.wasm', 'application/wasm', (p) => { pw = p; report(); }, CONFIG.ffmpeg.wasmBytes),
-        ]);
-        this.assets = { coreURL, wasmURL, base };
-      }
-      const src = `(${ffWorkerMain.toString()})()`;
-      this.worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
-      this.worker.onmessage = (e) => this._onMessage(e.data);
-      this.worker.onerror = (e) => { const err = new Error(e.message || 'ffmpeg worker crashed'); for (const p of this.pending.values()) p.reject(err); this.pending.clear(); };
-      await this._call('load', { coreURL: this.assets.coreURL, wasmURL: this.assets.wasmURL });
-      this.ready = true;
-      onProgress(1);
-    })();
-    try { await this.loading; }
-    catch (e) { this.terminate(); throw new ExtractError('FFMPEG', `Couldn't start ffmpeg.wasm: ${e.message}`, { hints: ['Check your connection to cdn.jsdelivr.net, or put the core files in ./vendor/ffmpeg/ (see README).'], actions: ['settings'] }); }
-    finally { this.loading = null; }
-  },
-
-  _call(type, payload, transfer = []) {
-    return new Promise((resolve, reject) => {
-      if (!this.worker) return reject(abortError());
-      const id = ++this.seq;
-      this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ id, type, payload }, transfer);
-    });
-  },
-  _onMessage({ id, type, payload }) {
-    if (type === 'log') return this.onLog?.(payload);
-    if (type === 'progress') return this.onProgress?.(payload);
-    const p = this.pending.get(id);
-    if (!p) return;
-    this.pending.delete(id);
-    if (type === 'error') p.reject(new Error(payload)); else p.resolve(payload);
-  },
-  terminate() {
-    this.worker?.terminate(); this.worker = null; this.ready = false;
-    for (const p of this.pending.values()) p.reject(abortError());
-    this.pending.clear();
-  },
-
-  /** Write inputs, run ffmpeg, read the output. Cancelling terminates the worker (assets stay cached). */
-  async run({ inputs, args, output, duration = 0, onProgress = () => {}, signal }) {
-    const abort = () => this.terminate();
-    signal?.addEventListener('abort', abort, { once: true });
-    const logs = [];
-    let dur = duration;
-    const toSec = (a, b, c) => (+a) * 3600 + (+b) * 60 + (+c);
-    this.onLog = ({ message = '' }) => {
-      logs.push(message); if (logs.length > 80) logs.shift();
-      if (!dur) { const m = /Duration: (\d+):(\d+):(\d+(?:\.\d+)?)/.exec(message); if (m) dur = toSec(m[1], m[2], m[3]); }
-      const t = /time=(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(message);
-      if (t && dur) onProgress(clamp01(toSec(t[1], t[2], t[3]) / dur));
-    };
-    this.onProgress = ({ progress }) => { if (progress > 0 && progress <= 1) onProgress(progress); };
-    try {
-      for (const f of inputs) await this._call('write', { path: f.name, data: f.data });
-      const code = await this._call('exec', { args });
-      if (code !== 0) throw new ExtractError('FFMPEG', `ffmpeg exited with code ${code}.`, { hints: [logs.slice(-4).join(' · ').slice(0, 400)] });
-      const data = await this._call('read', { path: output });
-      for (const f of inputs) this._call('unlink', { path: f.name }).catch(() => {});
-      this._call('unlink', { path: output }).catch(() => {});
-      onProgress(1);
-      return data;
-    } catch (e) {
-      if (signal?.aborted) throw abortError();
-      throw e instanceof ExtractError ? e : new ExtractError('FFMPEG', e.message);
-    } finally {
-      signal?.removeEventListener('abort', abort);
-      this.onLog = this.onProgress = null;
-    }
-  },
-
-  async clearCache() {
-    try { await caches.delete(CONFIG.ffmpeg.cacheName); } catch { /* ignore */ }
-    if (this.assets) { URL.revokeObjectURL(this.assets.coreURL); URL.revokeObjectURL(this.assets.wasmURL); }
-    this.assets = null; this.terminate();
-  },
-};
-
-/* ---- 5b. Image conversion: native canvas, no library ----------------------
-   Needs readable bytes (CORS-enabled CDN or the proxy): a canvas painted from a
-   cross-origin <img> is "tainted" and can't be exported. */
-async function convertImage(bytes, mime, format, quality = 0.92) {
-  const type = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp' }[format];
-  let bmp;
-  try { bmp = await createImageBitmap(new Blob([bytes], { type: mime || 'image/jpeg' })); }
-  catch { throw new ExtractError('FFMPEG', `This browser can't decode the ${extFromMime(mime) || 'source'} image for conversion.`, { hints: ['Choose "Original" to save the file as served.'] }); }
-  const useOff = typeof OffscreenCanvas !== 'undefined';
-  const canvas = useOff ? new OffscreenCanvas(bmp.width, bmp.height) : Object.assign(document.createElement('canvas'), { width: bmp.width, height: bmp.height });
-  const ctx = canvas.getContext('2d');
-  if (format === 'jpg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, bmp.width, bmp.height); } // JPEG has no alpha
-  ctx.drawImage(bmp, 0, 0);
-  bmp.close?.();
-  const blob = useOff ? await canvas.convertToBlob({ type, quality }) : await new Promise((r) => canvas.toBlob(r, type, quality));
-  return blob; // Safari may hand back PNG when asked for WebP: callers check blob.type
-}
-
-/* ---- 5c. ZIP writer (STORE) -------------------------------------------------
-   LIBRARY DECISION: inlined (~50 lines) instead of JSZip/fflate. Photos and
-   videos are already compressed, so DEFLATE would save under 2% for extra code
-   and CPU time. Limits: ZIP32, so under 4 GB total. */
-const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
-function crc32(u8) { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
-function makeZip(files) {
-  const enc = new TextEncoder(); const parts = []; const central = []; let offset = 0;
-  const now = new Date();
-  const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
-  const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
-  const used = new Set();
-  for (const f of files) {
-    let name = f.name; let i = 2;
-    while (used.has(name)) name = f.name.replace(/(\.[^.]+)?$/, ` (${i++})$1`);
-    used.add(name);
-    const nameBytes = enc.encode(name); const data = f.data; const crc = crc32(data);
-    const lh = new DataView(new ArrayBuffer(30));
-    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true); lh.setUint16(8, 0, true);
-    lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true); lh.setUint32(14, crc, true);
-    lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true); lh.setUint16(26, nameBytes.length, true); lh.setUint16(28, 0, true);
-    parts.push(lh.buffer, nameBytes, data);
-    const ch = new DataView(new ArrayBuffer(46));
-    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true); ch.setUint16(10, 0, true);
-    ch.setUint16(12, dosTime, true); ch.setUint16(14, dosDate, true); ch.setUint32(16, crc, true);
-    ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true); ch.setUint16(28, nameBytes.length, true);
-    ch.setUint32(42, offset, true);
-    central.push(ch.buffer, nameBytes);
-    offset += 30 + nameBytes.length + data.length;
-  }
-  const cdSize = central.reduce((n, b) => n + (b.byteLength ?? b.length), 0);
-  const end = new DataView(new ArrayBuffer(22));
-  end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
-  end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
-  return new Blob([...parts, ...central, end.buffer], { type: 'application/zip' });
-}
 
 /* ===========================================================================
    §6 MEDIA MODEL
@@ -1434,15 +1231,27 @@ function mapYtdlp(info, m) {
     caption: info.description || '', thumbnail: info.thumbnail || items[0]?.thumbnail || '', duration: info.duration || 0, items, notes: ['Extracted by yt-dlp on the proxy machine.'] });
 }
 
-/* Shared core surface passed to modular platform adapters in adapters/*.js */
+const CL = (ext) => ({ mp4: 'MP4', webm: 'WebM', mkv: 'MKV', m4a: 'M4A', mp3: 'MP3', opus: 'Opus', ogg: 'OGG', mov: 'MOV', '3gp': '3GP', jpg: 'JPG', png: 'PNG', webp: 'WebP', gif: 'GIF', heic: 'HEIC', avif: 'AVIF', wav: 'WAV', flac: 'FLAC', aac: 'AAC', m4v: 'M4V', zip: 'ZIP' }[ext] || String(ext || '').toUpperCase());
+const withExt = (name, ext) => `${String(name).replace(/\.(mp4|webm|mkv|m4a|mp3|jpg|png|webp|gif|zip)$/i, '')}.${ext}`;
+function triggerDownload(href, filename) {
+  const a = h('a', { href, download: filename || '', rel: 'noopener', style: { display: 'none' } });
+  document.body.append(a); a.click(); setTimeout(() => a.remove(), 1000);
+}
+
+/* Shared core surface passed to client-side processing libs and modular platform adapters */
 window.ExtractorCore = {
-  CONFIG, NAV_HEADERS, Net, ExtractError, HINTS, Strategies,
+  CONFIG, NAV_HEADERS, Settings, Net, ExtractError, HINTS, Strategies,
   S, Item, Result, runStrategies, mergeMeta,
   $, $$, parseDoc, metaOf, scriptJSON, jsonAfter, jsonStrings,
   nearest, deepFindIn, cookieValue, uniqBy, firstLine, isHttpURL,
   extFromURL, parseMime, hostOf,
+  readAll, abortError, isAbort, clamp01, fmt, MIME, extFromMime,
+  CL, withExt, triggerDownload,
 };
 </script>
+<!-- §5 PROCESSING: classic UMD scripts so index.html works over both http:// and file:// -->
+<script src="lib/zip.js"></script>
+<script src="lib/processor.js"></script>
 <!-- §7 ADAPTERS: classic UMD scripts so index.html works over both http:// and file:// -->
 <script src="adapters/shared.js"></script>
 <script src="adapters/youtube.js"></script>
@@ -1454,6 +1263,9 @@ window.ExtractorCore = {
 <script src="adapters/direct.js"></script>
 <script>
 'use strict';
+const { crc32, makeZip } = window.ExtractorZip;
+const Processor = window.ExtractorProcessor;
+const { FFmpeg, convertImage, Job, stagesFor, runRecipe } = Processor;
 /* ===========================================================================
    §8 DETECTION
    =========================================================================== */
@@ -1496,7 +1308,6 @@ function detect(text) {
    Only options that make sense for this item appear.
    Recipes: download | mux | audio | image | gif | zip
    =========================================================================== */
-const CL = (ext) => ({ mp4: 'MP4', webm: 'WebM', mkv: 'MKV', m4a: 'M4A', mp3: 'MP3', opus: 'Opus', ogg: 'OGG', mov: 'MOV', '3gp': '3GP', jpg: 'JPG', png: 'PNG', webp: 'WebP', gif: 'GIF', heic: 'HEIC', avif: 'AVIF', wav: 'WAV', flac: 'FLAC', aac: 'AAC', m4v: 'M4V', zip: 'ZIP' }[ext] || String(ext || '').toUpperCase());
 const TYPE_LABEL = { video: 'Video', image: 'Photo', audio: 'Audio', gif: 'GIF' };
 const qualityOf = (s) => (s.width && s.height ? Math.min(s.width, s.height) : s.height || 0);
 function qualityKey(s) {
@@ -1639,7 +1450,6 @@ function fileBase(r, idx) {
   if (r.items.length > 1 && idx != null) parts.push(String(idx + 1));
   return sanitizeFilename(parts.filter(Boolean).join('_'), 100).replace(/\s+/g, '_');
 }
-const withExt = (name, ext) => `${String(name).replace(/\.(mp4|webm|mkv|m4a|mp3|jpg|png|webp|gif|zip)$/i, '')}.${ext}`;
 function batchRecipe(r, item, idx, opts) {
   const base = fileBase(r, idx);
   if (item.type === 'image') { const s = item.streams[0]; const f = opts.imageFormat; return { op: 'image', stream: s, format: f, ext: f === 'original' ? s.container : f, filename: base, label: `Photo ${idx + 1}` }; }
@@ -1652,149 +1462,8 @@ function batchRecipe(r, item, idx, opts) {
 }
 
 /* ===========================================================================
-   §10 JOB RUNNER
+   §10 JOB RUNNER — provided by lib/processor.js (Job, stagesFor, runRecipe).
    =========================================================================== */
-class Job {
-  constructor(title, subtitle, stages) {
-    this.title = title; this.subtitle = subtitle || '';
-    this.controller = new AbortController();
-    this.stages = stages.map((s) => ({ weight: 1, ...s, p: 0, status: 'pending', detail: '' }));
-    this.listeners = new Set(); this._raf = 0;
-  }
-  get signal() { return this.controller.signal; }
-  cancel() { this.controller.abort(); }
-  stage(id) {
-    const s = this.stages.find((x) => x.id === id) || { id, weight: 0, p: 0, status: 'pending', detail: '' };
-    const emit = () => this.emit();
-    return {
-      start: (d = '') => { s.status = 'active'; s.detail = d; emit(); },
-      progress: (p, d) => { s.status = 'active'; s.p = Number.isNaN(p) ? NaN : clamp01(p); if (d != null) s.detail = d; emit(); },
-      done: (d) => { s.status = 'done'; s.p = 1; if (d != null) s.detail = d; emit(); },
-      fail: (d) => { s.status = 'fail'; if (d != null) s.detail = d; emit(); },
-    };
-  }
-  get overall() {
-    const tw = this.stages.reduce((a, s) => a + s.weight, 0) || 1;
-    return this.stages.reduce((a, s) => a + s.weight * (s.status === 'done' ? 1 : Number.isNaN(s.p) ? 0 : s.p), 0) / tw;
-  }
-  get indeterminate() { return this.stages.some((s) => s.status === 'active' && Number.isNaN(s.p)); }
-  emit() {
-    if (this._raf) return;
-    const run = () => { this._raf = 0; for (const l of this.listeners) l(this); };
-    this._raf = document.hidden ? setTimeout(run, 250) : requestAnimationFrame(run);
-  }
-}
-const KIND_LABEL = { muxed: 'video', video: 'video stream', audio: 'audio', image: 'image' };
-function ffStage() { return { id: 'ff', label: FFmpeg.ready ? 'ffmpeg.wasm ready' : 'Load ffmpeg.wasm (one-time ~32 MB)', weight: FFmpeg.ready ? 0.1 : 4 }; }
-function stagesFor(recipe) {
-  switch (recipe.op) {
-    case 'download': return [{ id: 'dl', label: `Download ${KIND_LABEL[recipe.stream.kind] || 'file'}`, weight: 10 }];
-    case 'mux': return [{ id: 'v', label: 'Download video stream', weight: 8 }, { id: 'a', label: 'Download audio stream', weight: 3 }, ffStage(), { id: 'run', label: 'Merge video + audio (stream copy)', weight: 1 }];
-    case 'audio': return [{ id: 'src', label: `Download ${recipe.source.kind === 'audio' ? 'audio stream' : 'video'}`, weight: 6 }, ffStage(),
-      { id: 'run', label: recipe.codec === 'mp3' ? `Encode MP3 · ${recipe.kbps} kbps` : recipe.codec === 'copy' ? 'Extract audio (stream copy)' : 'Encode AAC · 192 kbps', weight: recipe.codec === 'copy' ? 0.5 : 4 }];
-    case 'gif': return [{ id: 'src', label: 'Download video', weight: 4 }, ffStage(), { id: 'run', label: 'Render GIF (two-pass palette)', weight: 4 }];
-    case 'image': return [{ id: 'dl', label: 'Download image', weight: 4 }, ...(recipe.format !== 'original' ? [{ id: 'cv', label: `Convert to ${CL(recipe.format)}`, weight: 1 }] : [])];
-    case 'zip': return [...recipe.entries.map((e, i) => ({ id: 'e' + i, label: e.label, weight: 3 })), { id: 'zip', label: 'Package ZIP', weight: 0.5 }];
-    default: return [];
-  }
-}
-function triggerDownload(href, filename) {
-  const a = h('a', { href, download: filename || '', rel: 'noopener', style: { display: 'none' } });
-  document.body.append(a); a.click(); setTimeout(() => a.remove(), 1000);
-}
-
-async function runRecipe(recipe, job) {
-  const signal = job.signal;
-  const fetchTo = async (stream, stageId) => {
-    const st = job.stage(stageId); st.start(Net.proxy.ok && stream.via !== 'direct' ? 'via proxy' : 'direct');
-    const r = await Net.fetchBinary(stream, { signal, onProgress: (p, got, total) => st.progress(p, total ? `${fmt.bytes(got)} / ${fmt.bytes(total)}` : fmt.bytes(got)) });
-    st.done(`${fmt.bytes(r.data.length)} · ${r.mode === 'proxy' ? 'via proxy' : 'direct'}`);
-    return r;
-  };
-  const ffLoad = async () => {
-    const st = job.stage('ff'); st.start(FFmpeg.ready ? 'ready' : 'starting');
-    await FFmpeg.load((p) => st.progress(p, FFmpeg.assets ? 'starting worker' : `${fmt.pct(p)} of ~32 MB`));
-    st.done(FFmpeg.assets?.base === CONFIG.ffmpeg.localBase ? 'local copy' : 'cached for next time');
-  };
-  const runFF = async (inputs, args, output, dur) => {
-    const st = job.stage('run'); st.start();
-    const data = await FFmpeg.run({ inputs, args, output, duration: dur, signal, onProgress: (p) => st.progress(p) });
-    st.done(fmt.bytes(data.length));
-    return data;
-  };
-  const dur = recipe.duration || 0;
-
-  switch (recipe.op) {
-    case 'download': {
-      const s = recipe.stream;
-      if (Net.proxy.ok && !Net.proxy.template && s.via !== 'direct' && (s.size || 0) > CONFIG.streamThresholdBytes) {
-        const st = job.stage('dl'); st.start();
-        triggerDownload(Net.proxify(s.url, { headers: s.headers, download: withExt(recipe.filename, recipe.ext) }), withExt(recipe.filename, recipe.ext));
-        st.done('streaming to disk');
-        return { streamed: true, filename: withExt(recipe.filename, recipe.ext) };
-      }
-      const r = await fetchTo(s, 'dl');
-      const ext = (s.kind === 'image' && extFromMime(r.mime)) || recipe.ext;
-      return { blob: new Blob([r.data], { type: MIME[ext] || r.mime || 'application/octet-stream' }), filename: withExt(recipe.filename, ext) };
-    }
-    case 'mux': {
-      const [v, a] = await Promise.all([fetchTo(recipe.video, 'v'), fetchTo(recipe.audio, 'a')]);
-      await ffLoad();
-      const vin = `v.${recipe.video.container || 'mp4'}`; const ain = `a.${recipe.audio.container || 'm4a'}`; const out = `out.${recipe.ext}`;
-      const data = await runFF([{ name: vin, data: v.data }, { name: ain, data: a.data }],
-        ['-hide_banner', '-i', vin, '-i', ain, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', ...(recipe.ext === 'mp4' ? ['-movflags', '+faststart'] : []), out], out, dur);
-      return { blob: new Blob([data], { type: MIME[recipe.ext] }), filename: withExt(recipe.filename, recipe.ext) };
-    }
-    case 'audio': {
-      const src = await fetchTo(recipe.source, 'src');
-      await ffLoad();
-      const inp = `in.${recipe.source.container === 'm4a' ? 'm4a' : recipe.source.container || 'mp4'}`; const out = `out.${recipe.ext}`;
-      const codec = recipe.codec === 'mp3' ? ['-c:a', 'libmp3lame', '-b:a', `${recipe.kbps || 192}k`] : recipe.codec === 'copy' ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k'];
-      const data = await runFF([{ name: inp, data: src.data }], ['-hide_banner', '-i', inp, '-vn', '-map', '0:a:0', ...codec, ...(recipe.ext === 'm4a' ? ['-movflags', '+faststart'] : []), out], out, dur);
-      return { blob: new Blob([data], { type: MIME[recipe.ext] }), filename: withExt(recipe.filename, recipe.ext) };
-    }
-    case 'gif': {
-      const src = await fetchTo(recipe.source, 'src');
-      await ffLoad();
-      const data = await runFF([{ name: 'in.mp4', data: src.data }],
-        ['-hide_banner', '-i', 'in.mp4', '-vf', 'fps=15,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=4', '-loop', '0', 'out.gif'], 'out.gif', dur);
-      return { blob: new Blob([data], { type: 'image/gif' }), filename: withExt(recipe.filename, 'gif') };
-    }
-    case 'image': {
-      const r = await fetchTo(recipe.stream, 'dl');
-      const srcExt = extFromMime(r.mime) || recipe.stream.container;
-      if (recipe.format === 'original' || recipe.format === srcExt) {
-        if (recipe.format !== 'original') job.stage('cv').done(`already ${CL(srcExt)}`);
-        return { blob: new Blob([r.data], { type: MIME[srcExt] || r.mime }), filename: withExt(recipe.filename, srcExt) };
-      }
-      const st = job.stage('cv'); st.start();
-      const blob = await convertImage(r.data, r.mime || MIME[srcExt], recipe.format);
-      const outExt = extFromMime(blob.type) || recipe.format;
-      st.done(outExt !== recipe.format ? `${CL(outExt)}: this browser can't encode ${CL(recipe.format)}` : fmt.bytes(blob.size));
-      return { blob, filename: withExt(recipe.filename, outExt) };
-    }
-    case 'zip': {
-      const files = []; const failed = [];
-      for (let i = 0; i < recipe.entries.length; i++) {
-        const e = recipe.entries[i]; const st = job.stage('e' + i); st.start();
-        const sub = { signal, stage: () => ({ start() {}, progress: (p, d) => st.progress(p, d), done() {}, fail() {} }) };
-        try {
-          const res = await runRecipe(e, sub);
-          files.push({ name: res.filename, data: new Uint8Array(await res.blob.arrayBuffer()) });
-          st.done(fmt.bytes(res.blob.size));
-        } catch (err) {
-          if (signal.aborted) throw abortError();
-          failed.push(e.label); st.fail(err.message);
-        }
-      }
-      if (!files.length) throw new ExtractError('HTTP', 'None of the selected items could be downloaded.', { hints: [Net.proxy.ok ? 'Analyse the link again to refresh expired media URLs.' : HINTS.proxy], actions: ['settings'] });
-      const st = job.stage('zip'); st.start();
-      const blob = makeZip(files); st.done(fmt.bytes(blob.size));
-      return { blob, filename: withExt(recipe.filename, 'zip'), failed };
-    }
-    default: throw new Error('Unknown recipe ' + recipe.op);
-  }
-}
 
 /* ===========================================================================
    §11 UI: phases idle → identified → analysing → ready → processing → complete (| error)
@@ -2111,7 +1780,10 @@ function renderSummary(g, c, item, r) {
   if (c.codecs && g.id !== 'image') bits.push(c.codecs);
   if (c.size) bits.push(`~${fmt.bytes(c.size)}`);
   const op = c.recipe.op;
-  if (op === 'mux' || op === 'audio' || op === 'gif') bits.push(FFmpeg.ready ? 'ffmpeg ready' : 'uses ffmpeg.wasm (one-time ~32 MB)');
+  if (op === 'mux' || op === 'audio' || op === 'gif' || op === 'clean') {
+    const caps = Processor.capabilities();
+    bits.push(FFmpeg.ready ? 'ffmpeg ready' : caps.ffmpegSingleThread ? 'uses ffmpeg.wasm (one-time ~32 MB)' : 'ffmpeg.wasm unavailable (fallback available)');
+  }
   if (op === 'image' && c.recipe.format !== 'original') bits.push('converted in your browser');
   const s = c.recipe.stream || c.recipe.video || c.recipe.source;
   const proxied = s && (s.via === 'proxy' || (s.headers && Object.keys(s.headers).length));
@@ -2260,6 +1932,7 @@ function showError(e, at) {
     if (a === 'settings') actions.push(h('button', { type: 'button', class: 'btn small', onclick: openSettings }, icon('settings'), 'Proxy settings'));
     if (a === 'paste' && state.det?.adapter?.parseSource) actions.push(h('button', { type: 'button', class: 'btn small', onclick: openPaste }, icon('doc'), 'Paste page source'));
     if (a === 'open' && err.openUrl && isHttpURL(err.openUrl)) actions.push(h('a', { class: 'btn small accent', href: err.openUrl, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), 'Open file in new tab'));
+    if (a === 'fallback' && err.fallback?.recipe) actions.push(h('button', { type: 'button', class: 'btn small accent', onclick: () => startJob(err.fallback.recipe, { title: err.fallback.title || err.fallback.label, subtitle: state.lastRecipe?.subtitle || '' }) }, icon('download'), err.fallback.label));
   }
   actions.push(h('button', { type: 'button', class: 'btn small', onclick: retry }, icon('refresh'), 'Try again'));
   if (at === 'process' && state.result) actions.push(h('button', { type: 'button', class: 'btn small ghost', onclick: backToOptions }, icon('back'), 'Back to options'));
@@ -2298,7 +1971,12 @@ async function reconfigureProxy() {
 function openSettings() {
   ui.proxyInput.value = Settings.data.proxy || '';
   ui.ffmpegInput.value = Settings.data.ffmpegBase || '';
-  ui.ffmpegStatus.textContent = FFmpeg.ready ? 'Loaded in this session.' : '';
+  const caps = Processor.capabilities();
+  ui.ffmpegStatus.textContent = FFmpeg.ready
+    ? 'Loaded in this session.'
+    : caps.ffmpegSingleThread
+      ? 'Not loaded yet · single-threaded core (no COOP/COEP needed).'
+      : `Unavailable in this tab: ${caps.ffmpegUnavailableReason}`;
   refreshProxyUI();
   ui.settings.showModal();
 }
@@ -2375,7 +2053,7 @@ function init() {
 }
 
 /* Test / debugging handle (no side effects) */
-window.MediaExtractor = { version: APP_VERSION, ADAPTERS, detect, findURL, planOptions, videoChoices, audioChoices, imageChoices, Net, FFmpeg, runRecipe, Job, makeZip, crc32, parseMPD: PLATFORM_BY_ID.facebook?.parseMPD, igShortcodeToPk: PLATFORM_BY_ID.instagram?.shortcodeToPk, convertImage, MetaMedia: window.ExtractorCore.MetaMedia, ExtractError, state };
+window.MediaExtractor = { version: APP_VERSION, ADAPTERS, detect, findURL, planOptions, videoChoices, audioChoices, imageChoices, Net, Processor, FFmpeg, runRecipe, Job, makeZip, crc32, parseMPD: PLATFORM_BY_ID.facebook?.parseMPD, igShortcodeToPk: PLATFORM_BY_ID.instagram?.shortcodeToPk, convertImage, MetaMedia: window.ExtractorCore.MetaMedia, ExtractError, state };
 init();
 </script>
 </body>
