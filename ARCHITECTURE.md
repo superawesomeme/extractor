@@ -23,15 +23,15 @@ All six reference sites depend on opaque, proprietary server backends that impos
 2. **User-owned proxy only where browsers enforce origin restrictions.** [`proxy/server.mjs`](proxy/server.mjs) (zero-dependency Node 18+) and [`proxy/worker.js`](proxy/worker.js) (Cloudflare Worker / standard `fetch` runtime) are minimal pass-through CORS proxies with an explicit host allowlist.
 3. **Optional local `yt-dlp` bridge.** When `yt-dlp` is installed on the same machine running `proxy/server.mjs`, `/proxy/ytdlp` serves as a final fallback strategy for supported platforms (disabled via `--no-ytdlp`, unavailable on `proxy/worker.js`).
 4. **Offline paste-source and bookmarklet bundle fallback.** When no proxy is running, users can paste page HTML (`view-source:`) or a JSON bookmarklet bundle directly into the app (`parseSource`).
-5. **Zero-build client-side processing.** Classic UMD `<script>` tags keep `index.html` usable over both `http://` and `file://`. Media muxing, audio extraction, and GIF rendering use single-threaded `@ffmpeg/core` (`ffmpeg.wasm`, loaded lazily without requiring COOP/COEP headers).
+5. **Zero-build vanilla ES Modules.** Native `<script type="module">` modules under `js/` and `lib/` keep the repo bundler-free and cleanly navigable (`css/`, `js/core.js`, `js/detector.js`, `js/processor.js`, `js/ui.js`, `js/app.js`, `js/adapters/*.js`). Serving over HTTP is required (opening via `file://` shows a clear notice). Media muxing, audio extraction, and GIF rendering use single-threaded `@ffmpeg/core` (`ffmpeg.wasm`, loaded lazily without requiring COOP/COEP headers).
 
 ---
 
 ## 2. Per-Platform Extraction Patterns
 
-Each platform is isolated in its own file under `adapters/`. Updating markup, tokens, or endpoints for a platform requires editing only that file.
+Each platform is isolated in its own file under `js/adapters/`. Updating markup, tokens, or endpoints for a platform requires editing only that file.
 
-### YouTube — [`adapters/youtube.js`](adapters/youtube.js)
+### YouTube — [`js/adapters/youtube.js`](js/adapters/youtube.js)
 
 - **URL schemes & short links:** `youtube.com` (`/watch?v=`, `/shorts/`, `/embed/`, `/live/`), `youtu.be/<id>`, `youtube-nocookie.com`.
 - **Strategy ladder:**
@@ -42,9 +42,9 @@ Each platform is isolated in its own file under `adapters/`. Updating markup, to
   5. Fallback to the local `yt-dlp` bridge when available on `proxy/server.mjs`.
 - **Token / signature handling:** Uses plain `f.url` streams only; skips `signatureCipher`, `cipher`, DRM, and OTF streams (no JS deciphering in the browser). Skips dubbed alternate audio tracks when a default track (`audioIsDefault`) exists.
 - **Muxing requirements:** 360p is typically muxed MP4. Higher resolutions return separate video-only and audio-only DASH streams, fetched in 10 MiB `Range` slices (to avoid throttling) and merged in-browser via `ffmpeg.wasm` (`-c copy`).
-- **Update location:** Edit client constants `C` at the top of `adapters/youtube.js`.
+- **Update location:** Edit client constants `C` at the top of `js/adapters/youtube.js`.
 
-### Instagram — [`adapters/instagram.js`](adapters/instagram.js)
+### Instagram — [`js/adapters/instagram.js`](js/adapters/instagram.js)
 
 - **URL schemes & short links:** `instagram.com`, `instagr.am`, and `ddinstagram.com` (`/p/`, `/reel/`, `/reels/`, `/tv/`, `/share/...`). Opaque `/share/...` links resolve via proxy redirect using a `curl`-like `User-Agent`.
 - **Strategy ladder:**
@@ -53,11 +53,11 @@ Each platform is isolated in its own file under `adapters/`. Updating markup, to
   3. Fallback: `/p/{code}/embed/captioned/` HTML (`contextJSON` payload, then `<video>`/`<img>` DOM tags).
   4. Fallback: post-page HTML (`data-sjs` JSON blobs, legacy `_sharedData` / `__additionalDataLoaded`, then OpenGraph meta tags).
   5. Fallback: local `yt-dlp` bridge when available.
-- **Token / signature handling:** Scrapes `LSD` and `csrftoken` from `https://www.instagram.com/`; sends `X-IG-App-ID`, `X-ASBD-ID`, `X-FB-LSD`, `X-CSRFToken`, and `doc_id`. Shares v1/GraphQL media normalization with Threads via `MetaMedia` in [`adapters/shared.js`](adapters/shared.js).
+- **Token / signature handling:** Scrapes `LSD` and `csrftoken` from `https://www.instagram.com/`; sends `X-IG-App-ID`, `X-ASBD-ID`, `X-FB-LSD`, `X-CSRFToken`, and `doc_id`. Shares v1/GraphQL media normalization with Threads via `MetaMedia` in [`js/adapters/shared.js`](js/adapters/shared.js).
 - **Muxing requirements:** None; `video_versions` provide muxed MP4 streams. Carousels mix images and videos and can be packaged into a store-only ZIP.
-- **Update location:** Edit `C` (`appId`, `asbdId`, `docIdLoggedOut`) or parsers in `adapters/instagram.js`.
+- **Update location:** Edit `C` (`appId`, `asbdId`, `docIdLoggedOut`) or parsers in `js/adapters/instagram.js`.
 
-### TikTok — [`adapters/tiktok.js`](adapters/tiktok.js)
+### TikTok — [`js/adapters/tiktok.js`](js/adapters/tiktok.js)
 
 - **URL schemes & short links:** `tiktok.com` (`/@user/video/{id}`, `/@user/photo/{id}`), short links (`vm.tiktok.com`, `vt.tiktok.com`, `tiktok.com/t/...`) resolved via proxy redirect or public oEmbed when no proxy is configured.
 - **Strategy ladder:**
@@ -66,9 +66,9 @@ Each platform is isolated in its own file under `adapters/`. Updating markup, to
   3. Fallback: local `yt-dlp` bridge when available.
 - **Token / signature / cookie handling:** Captures `tt_chain_token` from `x-proxy-set-cookie` returned by the proxy and forwards both `Cookie` and `Referer: https://www.tiktok.com/` on media and thumbnail requests (`thumbHeaders(result)`). `video.playAddr` is clean (no burned-in watermark); `bitrateInfo` supplies alternate qualities/codecs; `downloadAddr` is flagged `watermark: true`.
 - **Muxing requirements:** None; video streams are muxed MP4. Original audio (`music.playUrl`) is offered separately or alongside photo posts.
-- **Update location:** Edit `parsePage` or `fromItem` in `adapters/tiktok.js`.
+- **Update location:** Edit `parsePage` or `fromItem` in `js/adapters/tiktok.js`.
 
-### Facebook — [`adapters/facebook.js`](adapters/facebook.js)
+### Facebook — [`js/adapters/facebook.js`](js/adapters/facebook.js)
 
 - **URL schemes & short links:** `facebook.com` (`watch`, `reel`, `share`, `photo`, `posts`, `videos`), `fb.com`, and `fb.watch` (redirects followed through proxy).
 - **Strategy ladder:**
@@ -79,9 +79,9 @@ Each platform is isolated in its own file under `adapters/`. Updating markup, to
   5. Fallback: local `yt-dlp` bridge when available.
 - **Token / signature handling:** `fbcdn.net` URLs carry signed expiry query parameters; no custom client token is required.
 - **Muxing requirements:** `browser_native_*_url` streams are muxed MP4. Higher-resolution DASH MPD manifests parsed by `Facebook.parseMPD(xml)` (using browser `DOMParser`, or `core.DOMParser` in Node tests) yield separate video-only and audio-only `<BaseURL>` streams merged in-browser via `ffmpeg.wasm` (`-c copy`).
-- **Update location:** Edit field names in `parsePage` or XML handling in `parseMPD` inside `adapters/facebook.js`.
+- **Update location:** Edit field names in `parsePage` or XML handling in `parseMPD` inside `js/adapters/facebook.js`.
 
-### X (Twitter) — [`adapters/x.js`](adapters/x.js)
+### X (Twitter) — [`js/adapters/x.js`](js/adapters/x.js)
 
 - **URL schemes & short links:** `x.com`, `twitter.com`, plus URL-normalization aliases in `bareHosts`/`hosts` (`fxtwitter.com`, `vxtwitter.com`, `fixupx.com`, `fixvx.com`, `twittpr.com`).
 - **Strategy ladder:**
@@ -90,9 +90,9 @@ Each platform is isolated in its own file under `adapters/`. Updating markup, to
   3. Fallback: local `yt-dlp` bridge when available.
 - **Token / signature handling:** Deterministic embed token derived from the tweet ID: `((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '')`.
 - **Muxing requirements:** None; `video_info.variants` supply muxed MP4 files at multiple bitrates (dimensions parsed from URL paths), `animated_gif` items are silent muxed MP4s, and photos use `?format={ext}&name=orig|large|medium|small`.
-- **Update location:** Edit `token()`, the syndication URL, or `fromSyndication()` in `adapters/x.js`.
+- **Update location:** Edit `token()`, the syndication URL, or `fromSyndication()` in `js/adapters/x.js`.
 
-### Threads — [`adapters/threads.js`](adapters/threads.js)
+### Threads — [`js/adapters/threads.js`](js/adapters/threads.js)
 
 - **URL schemes & short links:** `threads.net` and `threads.com` (`/@{user}/post/{id}`, `/t/{id}`; `threads.net` redirects to `threads.com` through the proxy).
 - **Strategy ladder:**
@@ -102,14 +102,14 @@ Each platform is isolated in its own file under `adapters/`. Updating markup, to
   - Note: `yt-dlp` does not have a Threads extractor, so no `yt-dlp` bridge fallback is wired.
 - **Token / signature handling:** No custom client token required for public posts.
 - **Muxing requirements:** None; `video_versions` are muxed MP4 streams.
-- **Update location:** Edit `parsePage` or `parseEmbed` selectors in `adapters/threads.js`.
+- **Update location:** Edit `parsePage` or `parseEmbed` selectors in `js/adapters/threads.js`.
 
-### Direct File — [`adapters/direct.js`](adapters/direct.js)
+### Direct File — [`js/adapters/direct.js`](js/adapters/direct.js)
 
 - **URL schemes:** Registered last as a catch-all matching any `http(s)` URL whose extension appears in `MEDIA_EXT` (video, audio, or image).
 - **Token / signature handling:** None; passes the URL through verbatim.
 - **Muxing requirements:** Optional user-requested conversion only (e.g., audio to MP3 via `ffmpeg.wasm`, image format conversion via Canvas).
-- **Update location:** Edit `MEDIA_EXT` in `adapters/direct.js`.
+- **Update location:** Edit `MEDIA_EXT` in `js/adapters/direct.js`.
 
 ---
 
@@ -134,7 +134,7 @@ Each platform is isolated in its own file under `adapters/`. Updating markup, to
 
 ### Supported Proxy & Fallback Modes
 
-- **Local proxy ([`proxy/server.mjs`](proxy/server.mjs)):** Zero-dependency Node 18+ server serving `index.html`, `adapters/*.js`, optional `vendor/`, `/proxy`, `/proxy/health`, and optional `/proxy/ytdlp`. Best option for YouTube and home-IP reliability.
+- **Local proxy ([`proxy/server.mjs`](proxy/server.mjs)):** Zero-dependency Node 18+ server serving `index.html`, `css/*.css`, `js/**/*.js`, `lib/*.js`, optional `vendor/`, `/proxy`, `/proxy/health`, and optional `/proxy/ytdlp`. Best option for YouTube and home-IP reliability.
 - **Edge Worker ([`proxy/worker.js`](proxy/worker.js)):** Deployable to Cloudflare Workers (or Deno Deploy / Bun / Vercel Edge) with `ALLOW_ORIGIN` and `EXTRA_ALLOW` environment variables. Implements the same `/proxy` and `/proxy/health` contract minus `/proxy/ytdlp`.
 - **User-configurable `{url}` template:** Supported in Settings for custom pass-through proxies (note: custom templates do not forward custom `?h=` header bundles or `dl=` streaming hints).
 - **Zero-proxy paste mode:** `parseSource` accepts `view-source:` HTML or bookmarklet JSON bundles for HTML-based adapters (`youtube`, `instagram`, `tiktok`, `facebook`, `threads`).
@@ -143,23 +143,24 @@ Each platform is isolated in its own file under `adapters/`. Updating markup, to
 
 ## 4. Strict Modular Adapter Contract & Extensibility
 
-### File Layout & Dual-Environment UMD Pattern
+### Vanilla ES Module Graph & File Layout
 
 ```text
-adapters/
-├── shared.js      # Initializes window.ExtractorAdapters; attaches resolveViaProxy & MetaMedia
-├── youtube.js     # YouTube adapter + InnerTube VISIONOS profile
-├── instagram.js   # Instagram adapter + igShortcodeToPk
-├── tiktok.js      # TikTok adapter + thumbHeaders hook
-├── facebook.js    # Facebook adapter + parseMPD
-├── x.js           # X (Twitter) adapter + deterministic embed token
-├── threads.js     # Threads adapter (reuses MetaMedia.fromV1)
-└── direct.js      # Catch-all direct media extension adapter (must load last)
+index.html (semantic shell, links css/theme.css + css/style.css + js/app.js)
+  └── js/app.js             (controller, state machine, UI wiring, window.MediaExtractor)
+        ├── js/core.js      (CONFIG, DOM/scrape utils, ExtractError, Settings, Net, media model)
+        ├── js/detector.js  (ADAPTERS registry, PLATFORM_BY_ID, findURL, detect)
+        │     └── js/adapters/{youtube,instagram,tiktok,facebook,x,threads,direct}.js
+        │           └── js/adapters/shared.js (resolveViaProxy, MetaMedia)
+        ├── js/processor.js (capability probing, Blob-worker FFmpeg, Canvas convert, Job runner)
+        │     └── lib/zip.js (local ~2 KB STORE ZIP32 writer)
+        └── js/ui.js        (options planner, dynamic rendering, progress & toast feedback)
 ```
 
-Every adapter uses a zero-dependency UMD/IIFE wrapper:
-- **Browser (`<script src="adapters/<name>.js">`):** Reads `window.ExtractorCore`, calls `window.ExtractorAdapters.register(adapter)`, and preserves full `file://` compatibility without ES module CORS errors or a bundler.
-- **Node.js (`require('./adapters/<name>.js')`):** Exports `{ ...META, createAdapter: (core) => adapter }`, enabling `proxy/server.mjs` to derive its host allowlist directly from the adapter files and letting `tests/adapters.test.mjs` run unit tests with a lightweight mock `core`.
+Every module is a zero-build native ES module (`"type": "module"` in [`package.json`](package.json)):
+- **No bundler or build step:** Browsers load `js/app.js` directly over HTTP (`node proxy/server.mjs` or any static HTTP server). Opening `index.html` over `file://` triggers a clear inline notice in `#stage` explaining that an HTTP server is required.
+- **Node.js compatibility:** `js/core.js` avoids top-level `window`/`document`/`location`/`DOMParser` reads, so [`proxy/server.mjs`](proxy/server.mjs) dynamically `import()`s `js/adapters/*.js` to build `ALLOWED_SUFFIXES` automatically and `npm test` imports modules directly without `createRequire`.
+- **Clean DAG (no circular imports):** `js/ui.js` communicates back to `js/app.js` exclusively via injected `actions` callbacks.
 
 ### Adapter Metadata & Interface Contract
 
@@ -170,7 +171,7 @@ Every adapter uses a zero-dependency UMD/IIFE wrapper:
 | `mono` | `string` | Yes | Short monogram glyph rendered in the input badge |
 | `hosts` | `RegExp \| null` | Yes | Hostname matcher (`null` only for the `direct` catch-all) |
 | `bareHosts` | `string[]` | Yes | Bare domains matched without `https://` in `findURL` |
-| `proxyHosts` | `string[]` | Yes | Suffix allowlist consumed automatically by `proxy/server.mjs` (and checked against `proxy/worker.js`) |
+| `proxyHosts` | `string[]` | Yes | Suffix allowlist exported directly and consumed automatically by `proxy/server.mjs` |
 | `cors` | `{ metadata, media, thumbs, noProxyLabel }` | Yes | Drives thumbnail proxying (`thumbs === 'proxy'`) and UI warning badge text (`noProxyLabel`) when no proxy is active |
 | `match(url)` | `function` | Yes | Returns match object, `{ unsupported: string }`, or `null` |
 | `describe(match)` | `function` | Yes | Short human-readable label for the detected link type |
@@ -179,29 +180,29 @@ Every adapter uses a zero-dependency UMD/IIFE wrapper:
 | `defaultAspect` | `string` | Optional | CSS aspect ratio for preview frame (defaults to `'16/10'`; TikTok uses `'9/16'`) |
 | `thumbHeaders(result)` | `function` | Optional | Returns extra proxy request headers required for thumbnails (used by TikTok) |
 
-`index.html` contains no platform-specific parsing logic, allowlists, or thumbnail/badge conditionals; it consumes `window.ExtractorAdapters.list` and each adapter's metadata (`cors`, `bareHosts`, `defaultAspect`, `thumbHeaders`).
+Each adapter module exports `META`, `proxyHosts`, `createAdapter(core = defaultCore)`, and `export default createAdapter()` (with `instagram.js` additionally exporting `igShortcodeToPk` and `facebook.js` exporting `parseMPD`). `index.html`, `js/ui.js`, and `js/app.js` contain no platform-specific parsing logic, allowlists, or thumbnail/badge conditionals.
 
 ### Updating an Existing Platform
 
-1. Edit only `adapters/<platform>.js` (e.g., rotated `doc_id`, client version, JSON key, or CSS selector).
-2. If you changed `proxyHosts`, mirror the change in `proxy/worker.js` (`proxy/server.mjs` picks it up automatically).
-3. Run `node --test tests/adapters.test.mjs` to verify contract compliance, parsing fixtures, and proxy allowlist parity.
+1. Edit only `js/adapters/<platform>.js` (e.g., rotated `doc_id`, client version, JSON key, or CSS selector).
+2. If you changed `proxyHosts`, mirror the change in [`proxy/worker.js`](proxy/worker.js) (`proxy/server.mjs` picks it up automatically).
+3. Run `npm test` to verify contract compliance, parsing fixtures, and proxy allowlist parity.
 
 ### Adding a New Platform
 
-1. Create `adapters/<id>.js` following the UMD pattern and contract above.
-2. Add `<script src="adapters/<id>.js"></script>` in `index.html` **before** `adapters/direct.js`.
-3. Add its `proxyHosts` to `ALLOWED_SUFFIXES` in `proxy/worker.js` (`proxy/server.mjs` auto-discovers it on startup).
-4. Add unit/fixture cases to `tests/adapters.test.mjs` and run `node --test tests/adapters.test.mjs`.
+1. Create `js/adapters/<id>.js` exporting `META`, `proxyHosts`, `createAdapter(core)`, and `export default createAdapter()`.
+2. Import and register it in [`js/detector.js`](js/detector.js) **before** `direct`.
+3. Add its `proxyHosts` to `ALLOWED_SUFFIXES` in [`proxy/worker.js`](proxy/worker.js) (`proxy/server.mjs` auto-discovers it on startup).
+4. Add unit/fixture cases to `tests/adapters.test.mjs` and run `npm test`.
 
 ---
 
 ## 5. Client-Side Processing Module & Graceful Fallbacks
 
-All post-processing lives outside `index.html` in two zero-build, dual-environment UMD scripts (preserving `file://` compatibility and enabling Node unit tests):
+All post-processing lives outside `index.html` in two zero-build vanilla ES modules:
 
-- [`lib/zip.js`](lib/zip.js) (`window.ExtractorZip`): ~2 KB STORE-only ZIP32 writer (`crc32`, `makeZip`, `makeZipBytes`, `ZIP32_MAX_BYTES`). Avoids `JSZip`/`fflate` because media formats are already compressed. Deduplicates colliding names and throws `RangeError` above 4 GiB.
-- [`lib/processor.js`](lib/processor.js) (`window.ExtractorProcessor`): exports `LIBRARY_DECISIONS`, `detectCapabilities`, `isMultiThreadedUrl`, `buildFFmpegArgs`, `buildFallbackPlan`, `FFmpeg`, `convertImage`, `Job`, `ffStage`, `stagesFor`, and `runRecipe`.
+- [`lib/zip.js`](lib/zip.js): ~2 KB STORE-only ZIP32 writer (`crc32`, `makeZip`, `makeZipBytes`, `ZIP32_MAX_BYTES`). Avoids `JSZip`/`fflate` because media formats are already compressed. Deduplicates colliding names and checks `ZIP32_MAX_BYTES` before computing CRC-32 (throwing `RangeError` above 4 GiB).
+- [`js/processor.js`](js/processor.js): exports `LIBRARY_DECISIONS`, `detectCapabilities`, `isMultiThreadedUrl`, `buildFFmpegArgs`, `buildFallbackPlan`, `createProcessor`, `Processor`, `FFmpeg`, `convertImage`, `Job`, `ffStage`, `stagesFor`, and `runRecipe`.
 
 ### Capability Probing & Core Resolution
 

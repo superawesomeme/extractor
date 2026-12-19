@@ -30,21 +30,18 @@
  *   - If YouTube rotates client constants, update `C` below (mirroring yt-dlp's
  *     INNERTUBE_CLIENTS['visionos'] in yt_dlp/extractor/youtube/_base.py).
  */
-(function (root, factory) {
-  'use strict';
-  const META = {
-    id: 'youtube',
-    bareHosts: ['youtube.com', 'youtu.be', 'youtube-nocookie.com'],
-    proxyHosts: ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'ytimg.com', 'googlevideo.com', 'ggpht.com', 'googleusercontent.com'],
-    cors: { metadata: 'direct', media: 'proxy', thumbs: 'direct', noProxyLabel: 'metadata only without proxy' },
-  };
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { ...META, createAdapter: (core) => factory(core, META) };
-  } else {
-    root.ExtractorAdapters.register(factory(root.ExtractorCore, META));
-  }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (core, META) {
-  'use strict';
+import * as defaultCore from '../core.js';
+
+export const META = {
+  id: 'youtube',
+  bareHosts: ['youtube.com', 'youtu.be', 'youtube-nocookie.com'],
+  proxyHosts: ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'ytimg.com', 'googlevideo.com', 'ggpht.com', 'googleusercontent.com'],
+  cors: { metadata: 'direct', media: 'proxy', thumbs: 'direct', noProxyLabel: 'metadata only without proxy' },
+};
+
+export const proxyHosts = META.proxyHosts;
+
+export function createAdapter(core = defaultCore) {
   const { CONFIG, NAV_HEADERS, Net, ExtractError, HINTS, Strategies, S, Item, Result, runStrategies, mergeMeta, jsonAfter, parseMime } = core;
 
   const YouTube = {
@@ -186,4 +183,8 @@
   };
 
   return YouTube;
-});
+}
+
+const defaultAdapter = createAdapter();
+
+export default defaultAdapter;

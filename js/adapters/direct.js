@@ -19,21 +19,18 @@
  * Maintenance:
  *   - Add or remove extensions in `MEDIA_EXT` below.
  */
-(function (root, factory) {
-  'use strict';
-  const META = {
-    id: 'direct',
-    bareHosts: [],
-    proxyHosts: [],
-    cors: { metadata: 'direct', media: 'auto', thumbs: 'direct', noProxyLabel: null },
-  };
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { ...META, createAdapter: (core) => factory(core, META) };
-  } else {
-    root.ExtractorAdapters.register(factory(root.ExtractorCore, META));
-  }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (core, META) {
-  'use strict';
+import * as defaultCore from '../core.js';
+
+export const META = {
+  id: 'direct',
+  bareHosts: [],
+  proxyHosts: [],
+  cors: { metadata: 'direct', media: 'auto', thumbs: 'direct', noProxyLabel: null },
+};
+
+export const proxyHosts = META.proxyHosts;
+
+export function createAdapter(core = defaultCore) {
   const { S, Item, Result, extFromURL } = core;
 
   const MEDIA_EXT = { mp4: 'video', webm: 'video', mov: 'video', m4v: 'video', mkv: 'video', m4a: 'audio', mp3: 'audio', ogg: 'audio', opus: 'audio', wav: 'audio', flac: 'audio', aac: 'audio', jpg: 'image', jpeg: 'image', png: 'image', webp: 'image', gif: 'image', avif: 'image' };
@@ -58,4 +55,8 @@
   };
 
   return Direct;
-});
+}
+
+const defaultAdapter = createAdapter();
+
+export default defaultAdapter;

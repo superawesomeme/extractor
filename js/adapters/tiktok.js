@@ -32,23 +32,22 @@
  *   - Update the rehydration JSON paths in `parsePage` or stream mappings in
  *     `fromItem` if TikTok alters its SSR schema or CDN header requirements.
  */
-(function (root, factory) {
-  'use strict';
-  const META = {
-    id: 'tiktok',
-    bareHosts: ['tiktok.com'],
-    proxyHosts: ['tiktok.com', 'tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokcdn-eu.com', 'tiktokv.com', 'tiktokv.us', 'tiktokv.eu', 'ibyteimg.com', 'byteoversea.com', 'muscdn.com', 'ttwstatic.com'],
-    cors: { metadata: 'direct', media: 'proxy', thumbs: 'proxy', noProxyLabel: 'needs proxy' },
-    defaultAspect: '9/16',
-  };
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { ...META, createAdapter: (core) => factory(core, META) };
-  } else {
-    root.ExtractorAdapters.register(factory(root.ExtractorCore, META));
-  }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (core, META) {
-  'use strict';
-  const { CONFIG, NAV_HEADERS, Net, ExtractError, HINTS, Strategies, S, Item, Result, runStrategies, scriptJSON, jsonAfter, deepFindIn, uniqBy, firstLine, resolveViaProxy } = core;
+import * as defaultCore from '../core.js';
+import { resolveViaProxy as defaultResolveViaProxy, MetaMedia as defaultMetaMedia } from './shared.js';
+
+export const META = {
+  id: 'tiktok',
+  bareHosts: ['tiktok.com'],
+  proxyHosts: ['tiktok.com', 'tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokcdn-eu.com', 'tiktokv.com', 'tiktokv.us', 'tiktokv.eu', 'ibyteimg.com', 'byteoversea.com', 'muscdn.com', 'ttwstatic.com'],
+  cors: { metadata: 'direct', media: 'proxy', thumbs: 'proxy', noProxyLabel: 'needs proxy' },
+  defaultAspect: '9/16',
+};
+
+export const proxyHosts = META.proxyHosts;
+
+export function createAdapter(core = defaultCore) {
+  const { CONFIG, NAV_HEADERS, Net, ExtractError, HINTS, Strategies, S, Item, Result, runStrategies, scriptJSON, jsonAfter, deepFindIn, uniqBy, firstLine } = core;
+  const resolveViaProxy = core.resolveViaProxy || defaultResolveViaProxy;
 
   const TikTok = {
     ...META,
@@ -157,4 +156,8 @@
   };
 
   return TikTok;
-});
+}
+
+const defaultAdapter = createAdapter();
+
+export default defaultAdapter;

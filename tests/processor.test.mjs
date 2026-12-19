@@ -1,36 +1,33 @@
 /**
- * Unit and integration tests for lib/zip.js, lib/processor.js,
- * scripts/vendor-ffmpeg.mjs, and proxy/server.mjs /lib/ + --coop-coep support.
+ * Unit and integration tests for lib/zip.js, js/processor.js,
+ * scripts/vendor-ffmpeg.mjs, and proxy/server.mjs /lib/ + /js/ + --coop-coep support.
  * Zero external dependencies (Node 18+ built-in node:test and node:assert/strict).
  *
+ *   npm test
  *   node --test tests/processor.test.mjs
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { server } from '../proxy/server.mjs';
-
-const require = createRequire(import.meta.url);
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const zipLib = require(path.join(ROOT, 'lib', 'zip.js'));
-const procMod = require(path.join(ROOT, 'lib', 'processor.js'));
-
-const { crc32, makeZip, makeZipBytes, ZIP32_MAX_BYTES } = zipLib;
-const {
+import * as zipLib from '../lib/zip.js';
+import {
   createProcessor,
   LIBRARY_DECISIONS,
   detectCapabilities,
   isMultiThreadedUrl,
   buildFFmpegArgs,
   buildFallbackPlan,
-} = procMod;
+} from '../js/processor.js';
+import { server } from '../proxy/server.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const { crc32, makeZip, makeZipBytes, ZIP32_MAX_BYTES } = zipLib;
 
 function tmpDir(t, prefix = 'mx-proc-') {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -299,7 +296,7 @@ test('scripts/vendor-ffmpeg.mjs copies valid assets and rejects corrupt wasm', (
   });
 });
 
-test('proxy/server.mjs serves /lib/*.js, blocks traversal, and gates COOP/COEP behind --coop-coep', async (t) => {
+test('proxy/server.mjs serves /lib/zip.js and /js/processor.js, blocks traversal, and gates COOP/COEP behind --coop-coep', async (t) => {
   // Default server (no --coop-coep)
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => {
@@ -309,17 +306,19 @@ test('proxy/server.mjs serves /lib/*.js, blocks traversal, and gates COOP/COEP b
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
 
-  for (const lib of ['/lib/zip.js', '/lib/processor.js']) {
-    const r = await fetch(`${base}${lib}`);
-    assert.equal(r.status, 200, lib);
+  for (const modPath of ['/lib/zip.js', '/js/processor.js']) {
+    const r = await fetch(`${base}${modPath}`);
+    assert.equal(r.status, 200, modPath);
     assert.match(r.headers.get('content-type') || '', /javascript/);
     assert.equal(r.headers.get('cache-control'), 'no-cache');
     assert.equal(r.headers.get('cross-origin-embedder-policy'), null);
     assert.equal(r.headers.get('cross-origin-opener-policy'), null);
   }
 
-  const bad = await fetch(`${base}/lib/%2e%2e/proxy/server.mjs`);
-  assert.ok(bad.status === 403 || bad.status === 404, `traversal returned ${bad.status}`);
+  for (const bad of ['/lib/%2e%2e/proxy/server.mjs', '/js/%2e%2e/proxy/server.mjs']) {
+    const r = await fetch(`${base}${bad}`);
+    assert.ok(r.status === 403 || r.status === 404, `${bad} traversal returned ${r.status}`);
+  }
 
   // Spawn server with --coop-coep
   const isoPort = await freePort();

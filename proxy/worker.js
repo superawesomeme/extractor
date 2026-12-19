@@ -21,7 +21,7 @@
  */
 // x-proxy-set-cookie carries the cookie jar after the request: cookies sent in `h`
 // plus every Set-Cookie seen while following redirects.
-// Mirrors the union of proxyHosts in adapters/*.js; parity is verified by tests/adapters.test.mjs.
+// Mirrors the union of proxyHosts in js/adapters/*.js; parity is verified by tests/adapters.test.mjs.
 export const ALLOWED_SUFFIXES = [
   'instagram.com', 'cdninstagram.com', 'instagr.am', 'ddinstagram.com', 'threads.net', 'threads.com', 'facebook.com', 'fb.watch', 'fb.com', 'fbcdn.net', 'fbsbx.com',
   'tiktok.com', 'tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokcdn-eu.com', 'tiktokv.com', 'tiktokv.us', 'tiktokv.eu', 'ibyteimg.com', 'byteoversea.com', 'muscdn.com', 'ttwstatic.com',

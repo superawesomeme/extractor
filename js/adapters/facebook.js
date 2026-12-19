@@ -29,21 +29,18 @@
  *   - Update field names in `parsePage` or XML attribute names in `parseMPD` if
  *     Facebook changes its embedded Relay JSON or MPD schema.
  */
-(function (root, factory) {
-  'use strict';
-  const META = {
-    id: 'facebook',
-    bareHosts: ['facebook.com', 'fb.watch', 'fb.com'],
-    proxyHosts: ['facebook.com', 'fb.watch', 'fb.com', 'fbcdn.net', 'fbsbx.com'],
-    cors: { metadata: 'proxy', media: 'proxy', thumbs: 'proxy', noProxyLabel: 'needs proxy' },
-  };
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { ...META, createAdapter: (core) => factory(core, META) };
-  } else {
-    root.ExtractorAdapters.register(factory(root.ExtractorCore, META));
-  }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (core, META) {
-  'use strict';
+import * as defaultCore from '../core.js';
+
+export const META = {
+  id: 'facebook',
+  bareHosts: ['facebook.com', 'fb.watch', 'fb.com'],
+  proxyHosts: ['facebook.com', 'fb.watch', 'fb.com', 'fbcdn.net', 'fbsbx.com'],
+  cors: { metadata: 'proxy', media: 'proxy', thumbs: 'proxy', noProxyLabel: 'needs proxy' },
+};
+
+export const proxyHosts = META.proxyHosts;
+
+export function createAdapter(core = defaultCore) {
   const { CONFIG, NAV_HEADERS, Net, ExtractError, HINTS, Strategies, S, Item, Result, runStrategies, parseDoc, metaOf, jsonStrings, nearest, firstLine, isHttpURL } = core;
 
   /** DASH MPD (single-file representations with absolute BaseURL) -> streams. */
@@ -136,4 +133,9 @@
   };
 
   return Facebook;
-});
+}
+
+const defaultAdapter = createAdapter();
+
+export const parseMPD = defaultAdapter.parseMPD;
+export default defaultAdapter;

@@ -1,34 +1,11 @@
 /**
- * Shared adapter registry and cross-platform helper utilities.
- *
- * Dual-environment zero-build script:
- * - Browser (<script src="adapters/shared.js">): initializes window.ExtractorAdapters
- *   and attaches resolveViaProxy / MetaMedia onto window.ExtractorCore.
- * - Node.js (require('./adapters/shared.js')): exports { createShared }.
+ * Shared adapter helpers (ES Module).
+ * Imported by js/adapters/instagram.js, js/adapters/tiktok.js,
+ * js/adapters/threads.js, and js/app.js.
  */
-(function (root, factory) {
-  'use strict';
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { createShared: factory };
-  } else {
-    const core = root.ExtractorCore || {};
-    const shared = factory(core);
-    core.resolveViaProxy = shared.resolveViaProxy;
-    core.MetaMedia = shared.MetaMedia;
-    root.ExtractorCore = core;
-    root.ExtractorAdapters = {
-      list: [],
-      register(adapter) {
-        if (!adapter || !adapter.id) return adapter;
-        const idx = this.list.findIndex((a) => a.id === adapter.id);
-        if (idx >= 0) this.list[idx] = adapter;
-        else this.list.push(adapter);
-        return adapter;
-      },
-    };
-  }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (core) {
-  'use strict';
+import * as defaultCore from '../core.js';
+
+export function createShared(core = defaultCore) {
   const { NAV_HEADERS, Net, ExtractError, S, Item, uniqBy, hostOf } = core;
 
   /** Follow a short/share link through the proxy and re-match the final URL. */
@@ -88,4 +65,6 @@
   };
 
   return { resolveViaProxy, MetaMedia };
-});
+}
+
+export const { resolveViaProxy, MetaMedia } = createShared();

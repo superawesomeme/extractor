@@ -30,22 +30,22 @@
  *   - Update `C` (`appId`, `asbdId`, `docIdLoggedOut`) when Instagram rotates its web
  *     constants (compare yt-dlp instagram.py and cobalt services/instagram.js).
  */
-(function (root, factory) {
-  'use strict';
-  const META = {
-    id: 'instagram',
-    bareHosts: ['instagram.com', 'instagr.am', 'ddinstagram.com'],
-    proxyHosts: ['instagram.com', 'cdninstagram.com', 'instagr.am', 'ddinstagram.com'],
-    cors: { metadata: 'proxy', media: 'proxy', thumbs: 'proxy', noProxyLabel: 'needs proxy' },
-  };
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { ...META, createAdapter: (core) => factory(core, META) };
-  } else {
-    root.ExtractorAdapters.register(factory(root.ExtractorCore, META));
-  }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (core, META) {
-  'use strict';
-  const { NAV_HEADERS, Net, ExtractError, HINTS, Strategies, S, Item, Result, runStrategies, parseDoc, metaOf, scriptJSON, jsonAfter, deepFindIn, cookieValue, firstLine, resolveViaProxy, MetaMedia } = core;
+import * as defaultCore from '../core.js';
+import { resolveViaProxy as defaultResolveViaProxy, MetaMedia as defaultMetaMedia } from './shared.js';
+
+export const META = {
+  id: 'instagram',
+  bareHosts: ['instagram.com', 'instagr.am', 'ddinstagram.com'],
+  proxyHosts: ['instagram.com', 'cdninstagram.com', 'instagr.am', 'ddinstagram.com'],
+  cors: { metadata: 'proxy', media: 'proxy', thumbs: 'proxy', noProxyLabel: 'needs proxy' },
+};
+
+export const proxyHosts = META.proxyHosts;
+
+export function createAdapter(core = defaultCore) {
+  const { NAV_HEADERS, Net, ExtractError, HINTS, Strategies, S, Item, Result, runStrategies, parseDoc, metaOf, scriptJSON, jsonAfter, deepFindIn, cookieValue, firstLine } = core;
+  const resolveViaProxy = core.resolveViaProxy || defaultResolveViaProxy;
+  const MetaMedia = core.MetaMedia || defaultMetaMedia;
 
   const IG_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
   function igShortcodeToPk(code) {
@@ -200,4 +200,9 @@
   };
 
   return Instagram;
-});
+}
+
+const defaultAdapter = createAdapter();
+
+export const igShortcodeToPk = defaultAdapter.shortcodeToPk;
+export default defaultAdapter;

@@ -36,10 +36,9 @@ import http from 'node:http';
 import { createReadStream, readdirSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
-import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const VERSION = 1;
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -49,12 +48,11 @@ const HOST = String(args.host ?? process.env.HOST ?? '127.0.0.1');
 const ALLOW_ANY = Boolean(args['allow-any']);
 const COOP_COEP = Boolean(args['coop-coep']);
 
-function loadAdapterProxyHosts() {
-  const adaptersDir = path.join(ROOT, 'adapters');
-  const req = createRequire(import.meta.url);
+async function loadAdapterProxyHosts() {
+  const adaptersDir = path.join(ROOT, 'js', 'adapters');
   const hosts = [];
   for (const file of readdirSync(adaptersDir).filter((f) => f.endsWith('.js') && f !== 'shared.js').sort()) {
-    const mod = req(path.join(adaptersDir, file));
+    const mod = await import(pathToFileURL(path.join(adaptersDir, file)).href);
     for (const host of mod?.proxyHosts || []) {
       const normalized = String(host).trim().toLowerCase();
       if (normalized) hosts.push(normalized);
@@ -68,8 +66,8 @@ const cliExtraHosts = String(args.allow || process.env.PROXY_ALLOW || '')
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
 
-/* Hosts the proxy may contact (suffix match), derived from adapters/*.js plus --allow / PROXY_ALLOW. */
-export const ALLOWED_SUFFIXES = [...new Set([...loadAdapterProxyHosts(), ...cliExtraHosts])];
+/* Hosts the proxy may contact (suffix match), derived from js/adapters/*.js plus --allow / PROXY_ALLOW. */
+export const ALLOWED_SUFFIXES = [...new Set([...(await loadAdapterProxyHosts()), ...cliExtraHosts])];
 const EXPLICIT = new Set(ALLOWED_SUFFIXES);
 /* Loopback, private, link-local and cloud-metadata hosts. Refused even with
    --allow-any unless named explicitly with --allow (e.g. for local testing). */
@@ -226,9 +224,10 @@ function handleYtdlp(res, u) {
   });
 }
 
-const STATIC_TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.wasm': 'application/wasm', '.json': 'application/json', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.md': 'text/markdown; charset=utf-8' };
+const STATIC_TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.wasm': 'application/wasm', '.json': 'application/json', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.md': 'text/markdown; charset=utf-8' };
 const INDEX_FILE = path.join(ROOT, 'index.html');
-const ADAPTERS_DIR = path.join(ROOT, 'adapters') + path.sep;
+const CSS_DIR = path.join(ROOT, 'css') + path.sep;
+const JS_DIR = path.join(ROOT, 'js') + path.sep;
 const LIB_DIR = path.join(ROOT, 'lib') + path.sep;
 const VENDOR_DIR = path.join(ROOT, 'vendor') + path.sep;
 async function handleStatic(req, res, u) {
@@ -237,10 +236,11 @@ async function handleStatic(req, res, u) {
   if (rel === '/' || rel === '') rel = '/index.html';
   const file = path.resolve(ROOT, '.' + rel);
   if (!file.startsWith(path.join(ROOT, path.sep)) || file.includes('\0')) return sendJSON(res, 403, { error: 'forbidden' });
-  // Only the app, platform adapters, client-side libs, and optional vendored ffmpeg core are served; nothing else in the repo.
-  const isAdapter = file.startsWith(ADAPTERS_DIR) && file.endsWith('.js');
+  // Only the app shell, css/, js/ (incl. js/adapters/), lib/, and optional vendor/ are served; nothing else in the repo.
+  const isCss = file.startsWith(CSS_DIR) && file.endsWith('.css');
+  const isJs = file.startsWith(JS_DIR) && file.endsWith('.js');
   const isLib = file.startsWith(LIB_DIR) && file.endsWith('.js');
-  const allowed = file === INDEX_FILE || isAdapter || isLib || file.startsWith(VENDOR_DIR);
+  const allowed = file === INDEX_FILE || isCss || isJs || isLib || file.startsWith(VENDOR_DIR);
   if (!allowed) return sendJSON(res, 404, { error: 'not_found' });
   let st;
   try { st = await stat(file); } catch { return sendJSON(res, 404, { error: 'not_found' }); }
@@ -248,7 +248,7 @@ async function handleStatic(req, res, u) {
   const headers = {
     'content-type': STATIC_TYPES[path.extname(file)] || 'application/octet-stream',
     'content-length': st.size,
-    'cache-control': (file === INDEX_FILE || isAdapter || isLib) ? 'no-cache' : 'public, max-age=86400',
+    'cache-control': (file === INDEX_FILE || isCss || isJs || isLib) ? 'no-cache' : 'public, max-age=86400',
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
   };

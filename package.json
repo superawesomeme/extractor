@@ -1,0 +1,10 @@
+{
+  "name": "media-extractor",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node proxy/server.mjs",
+    "test": "node --test tests/adapters.test.mjs tests/processor.test.mjs",
+    "vendor:ffmpeg": "node scripts/vendor-ffmpeg.mjs"
+  }
+}

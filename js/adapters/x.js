@@ -26,21 +26,18 @@
  *   - Update `token()` or the syndication URL / `fromSyndication()` schema if X
  *     changes its embed API.
  */
-(function (root, factory) {
-  'use strict';
-  const META = {
-    id: 'x',
-    bareHosts: ['x.com', 'twitter.com', 'fxtwitter.com', 'vxtwitter.com', 'fixupx.com', 'fixvx.com', 'twittpr.com'],
-    proxyHosts: ['x.com', 'twitter.com', 'twimg.com', 't.co'],
-    cors: { metadata: 'direct', media: 'direct', thumbs: 'direct', noProxyLabel: null },
-  };
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { ...META, createAdapter: (core) => factory(core, META) };
-  } else {
-    root.ExtractorAdapters.register(factory(root.ExtractorCore, META));
-  }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (core, META) {
-  'use strict';
+import * as defaultCore from '../core.js';
+
+export const META = {
+  id: 'x',
+  bareHosts: ['x.com', 'twitter.com', 'fxtwitter.com', 'vxtwitter.com', 'fixupx.com', 'fixvx.com', 'twittpr.com'],
+  proxyHosts: ['x.com', 'twitter.com', 'twimg.com', 't.co'],
+  cors: { metadata: 'direct', media: 'direct', thumbs: 'direct', noProxyLabel: null },
+};
+
+export const proxyHosts = META.proxyHosts;
+
+export function createAdapter(core = defaultCore) {
   const { Net, ExtractError, HINTS, Strategies, S, Item, Result, runStrategies, uniqBy, firstLine, extFromURL } = core;
 
   const X = {
@@ -114,4 +111,8 @@
   };
 
   return X;
-});
+}
+
+const defaultAdapter = createAdapter();
+
+export default defaultAdapter;

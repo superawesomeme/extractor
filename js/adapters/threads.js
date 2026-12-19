@@ -27,22 +27,21 @@
  *   - Update `parsePage` or `parseEmbed` selectors if Threads changes its Relay
  *     blob structure or embed HTML classes.
  */
-(function (root, factory) {
-  'use strict';
-  const META = {
-    id: 'threads',
-    bareHosts: ['threads.net', 'threads.com'],
-    proxyHosts: ['threads.net', 'threads.com', 'cdninstagram.com', 'fbcdn.net'],
-    cors: { metadata: 'proxy', media: 'proxy', thumbs: 'proxy', noProxyLabel: 'needs proxy' },
-  };
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { ...META, createAdapter: (core) => factory(core, META) };
-  } else {
-    root.ExtractorAdapters.register(factory(root.ExtractorCore, META));
-  }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (core, META) {
-  'use strict';
-  const { CONFIG, NAV_HEADERS, Net, ExtractError, S, Item, Result, runStrategies, $$, parseDoc, metaOf, scriptJSON, deepFindIn, uniqBy, firstLine, MetaMedia } = core;
+import * as defaultCore from '../core.js';
+import { resolveViaProxy as defaultResolveViaProxy, MetaMedia as defaultMetaMedia } from './shared.js';
+
+export const META = {
+  id: 'threads',
+  bareHosts: ['threads.net', 'threads.com'],
+  proxyHosts: ['threads.net', 'threads.com', 'cdninstagram.com', 'fbcdn.net'],
+  cors: { metadata: 'proxy', media: 'proxy', thumbs: 'proxy', noProxyLabel: 'needs proxy' },
+};
+
+export const proxyHosts = META.proxyHosts;
+
+export function createAdapter(core = defaultCore) {
+  const { CONFIG, NAV_HEADERS, Net, ExtractError, S, Item, Result, runStrategies, $, parseDoc, metaOf, scriptJSON, deepFindIn, uniqBy, firstLine } = core;
+  const MetaMedia = core.MetaMedia || defaultMetaMedia;
 
   const Threads = {
     ...META,
@@ -116,4 +115,8 @@
   };
 
   return Threads;
-});
+}
+
+const defaultAdapter = createAdapter();
+
+export default defaultAdapter;
