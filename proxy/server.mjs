@@ -7,6 +7,10 @@
  *   node proxy/server.mjs --allow example.com,cdn.example.net   (extra allowed hosts)
  *   node proxy/server.mjs --allow-any     (DANGER: open proxy; for the "Direct file" adapter)
  *   node proxy/server.mjs --no-ytdlp      (don't offer the yt-dlp bridge even if installed)
+ *   node proxy/server.mjs --coop-coep     (opt-in COOP/COEP headers for SharedArrayBuffer / core-mt;
+ *                                          OFF by default because single-threaded @ffmpeg/core needs
+ *                                          no special headers and COEP breaks cross-origin thumbnails
+ *                                          without CORP plus bookmarklet/popup flows)
  *
  * Why it exists: browsers only let a page read cross-origin responses that carry
  * CORS headers. Instagram, Threads, Facebook, TikTok and YouTube send none, some
@@ -43,6 +47,7 @@ const args = parseArgs(process.argv.slice(2));
 const PORT = Number(args.port ?? process.env.PORT ?? 8787);
 const HOST = String(args.host ?? process.env.HOST ?? '127.0.0.1');
 const ALLOW_ANY = Boolean(args['allow-any']);
+const COOP_COEP = Boolean(args['coop-coep']);
 
 function loadAdapterProxyHosts() {
   const adaptersDir = path.join(ROOT, 'adapters');
@@ -224,6 +229,7 @@ function handleYtdlp(res, u) {
 const STATIC_TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.wasm': 'application/wasm', '.json': 'application/json', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.md': 'text/markdown; charset=utf-8' };
 const INDEX_FILE = path.join(ROOT, 'index.html');
 const ADAPTERS_DIR = path.join(ROOT, 'adapters') + path.sep;
+const LIB_DIR = path.join(ROOT, 'lib') + path.sep;
 const VENDOR_DIR = path.join(ROOT, 'vendor') + path.sep;
 async function handleStatic(req, res, u) {
   let rel;
@@ -231,19 +237,26 @@ async function handleStatic(req, res, u) {
   if (rel === '/' || rel === '') rel = '/index.html';
   const file = path.resolve(ROOT, '.' + rel);
   if (!file.startsWith(path.join(ROOT, path.sep)) || file.includes('\0')) return sendJSON(res, 403, { error: 'forbidden' });
-  // Only the app, platform adapters, and an optional vendored ffmpeg core are served; nothing else in the repo.
-  const allowed = file === INDEX_FILE || (file.startsWith(ADAPTERS_DIR) && file.endsWith('.js')) || file.startsWith(VENDOR_DIR);
+  // Only the app, platform adapters, client-side libs, and optional vendored ffmpeg core are served; nothing else in the repo.
+  const isAdapter = file.startsWith(ADAPTERS_DIR) && file.endsWith('.js');
+  const isLib = file.startsWith(LIB_DIR) && file.endsWith('.js');
+  const allowed = file === INDEX_FILE || isAdapter || isLib || file.startsWith(VENDOR_DIR);
   if (!allowed) return sendJSON(res, 404, { error: 'not_found' });
   let st;
   try { st = await stat(file); } catch { return sendJSON(res, 404, { error: 'not_found' }); }
   if (!st.isFile()) return sendJSON(res, 404, { error: 'not_found' });
-  res.writeHead(200, {
+  const headers = {
     'content-type': STATIC_TYPES[path.extname(file)] || 'application/octet-stream',
     'content-length': st.size,
-    'cache-control': (file === INDEX_FILE || file.startsWith(ADAPTERS_DIR)) ? 'no-cache' : 'public, max-age=86400',
+    'cache-control': (file === INDEX_FILE || isAdapter || isLib) ? 'no-cache' : 'public, max-age=86400',
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
-  });
+  };
+  if (COOP_COEP) {
+    headers['cross-origin-opener-policy'] = 'same-origin';
+    headers['cross-origin-embedder-policy'] = 'require-corp';
+  }
+  res.writeHead(200, headers);
   if (req.method === 'HEAD') return res.end();
   createReadStream(file).pipe(res);
 }
@@ -270,6 +283,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const shown = HOST === '0.0.0.0' || HOST === '::' ? 'localhost' : HOST;
     console.log(`\n  Media Extractor running at http://${shown}:${PORT}`);
     console.log(`  Proxy endpoint:            http://${shown}:${PORT}/proxy${ALLOW_ANY ? '   (allow-any: OPEN PROXY, keep it private)' : ''}`);
+    if (COOP_COEP) console.log('  Cross-origin isolation:    COOP/COEP enabled (SharedArrayBuffer available; non-CORP thumbnails may be blocked)');
     if (HOST !== '127.0.0.1' && HOST !== 'localhost' && HOST !== '::1') console.log('  Warning: listening beyond localhost. Anyone who can reach this port can use the proxy.');
   });
 }
