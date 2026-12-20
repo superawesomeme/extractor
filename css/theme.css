@@ -10,12 +10,13 @@
   --pink: #FF9ECD;
   --indigo: #2508FF;
 
-  --bg-0: #07060d;
-  --bg-1: #0d0b19;
-  --ink: #0b0a14;                 /* dark text on bright accent fills */
-  --text: #F5F4FB;                /* ~18:1 on bg */
-  --text-2: #C3C1D6;              /* ~11:1 on bg */
-  --text-3: #9592AE;              /* ~6.4:1 on bg */
+  --bg-0: #0B0B10;
+  --bg-1: #12121A;
+  --bg-2: #181824;
+  --ink: #0B0B10;                 /* dark text on bright accent fills */
+  --text: #F5F4FB;                /* ~17:1 on #12121A */
+  --text-2: #C8C6DB;              /* ~11:1 on #12121A */
+  --text-3: #9E9BB8;              /* ~6.5:1 on #12121A */
   --line: rgba(255,255,255,.10);
   --line-2: rgba(255,255,255,.16);
   --glass: linear-gradient(180deg, rgba(255,255,255,.075), rgba(255,255,255,.03));
@@ -60,10 +61,11 @@
    =================================================================== */
 .bg { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none;
   background:
-    radial-gradient(1100px 620px at 8% -12%, rgba(37, 8, 255, .38), transparent 62%),
-    radial-gradient(900px 520px at 108% 6%, rgba(255, 158, 205, .16), transparent 60%),
+    radial-gradient(1100px 620px at 8% -12%, rgba(37, 8, 255, .34), transparent 62%),
+    radial-gradient(900px 520px at 108% 6%, rgba(255, 158, 205, .15), transparent 60%),
     radial-gradient(900px 640px at 50% 118%, rgba(78, 205, 196, .14), transparent 60%),
-    linear-gradient(180deg, #07060d 0%, #0c0a18 48%, #07060d 100%);
+    radial-gradient(700px 420px at 84% 88%, rgba(135, 206, 235, .10), transparent 62%),
+    linear-gradient(180deg, #0B0B10 0%, #12121A 52%, #0B0B10 100%);
 }
 .orb { position: absolute; width: 46vmax; height: 46vmax; border-radius: 50%; filter: blur(90px); opacity: .32; mix-blend-mode: screen; will-change: transform;
   animation: drift 26s ease-in-out infinite alternate; transition: background-color 900ms var(--ease-out); }

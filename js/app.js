@@ -68,10 +68,11 @@ function onInput({ immediate = false } = {}) {
   clearTimeout(identifyTimer);
   if (!text.trim()) { view.renderDetection({ status: 'none' }); return; }
   if (immediate) { view.renderDetection(detect(text)); return; }
+  if (state.phase === 'idle' || state.phase === 'identified') view.setPhase('identifying');
   ui.badge.classList.add('is-busy');
   ui.hint.className = 'detect-hint';
   ui.hint.textContent = 'Identifying…';
-  identifyTimer = setTimeout(() => view.renderDetection(detect(ui.url.value)), 160);
+  identifyTimer = setTimeout(() => view.renderDetection(detect(ui.url.value)), 100);
 }
 
 async function analyse({ html = null } = {}) {
@@ -88,14 +89,17 @@ async function analyse({ html = null } = {}) {
   if (state.job) { view.toast('Finish or cancel the current download first.'); return; }
   state.analysis?.abort();
   const ctrl = new AbortController();
+  let userCancelled = false;
+  const cancelAnalysis = () => { userCancelled = true; ctrl.abort(); };
   state.analysis = ctrl;
+  state.analysisCancel = cancelAnalysis;
   revokeURLs();
   state.result = null;
   state.errorAt = null;
   view.setPhase('analysing');
   view.announce(`Analysing ${det.adapter.name} link`);
   ui.badge.classList.add('is-busy');
-  const skeleton = view.renderSkeleton(det);
+  const skeleton = view.renderSkeleton(det, { onCancel: cancelAnalysis });
   try {
     let result;
     if (html != null) {
@@ -115,7 +119,14 @@ async function analyse({ html = null } = {}) {
     } else {
       result = await det.adapter.extract({ ...det.match }, { signal: ctrl.signal, step: skeleton.step });
     }
-    if (ctrl.signal.aborted) return;
+    if (ctrl.signal.aborted) {
+      if (userCancelled && state.analysis === ctrl) {
+        ui.stage.replaceChildren();
+        view.setPhase(state.det?.status === 'ok' ? 'identified' : 'idle');
+        view.toast('Cancelled.');
+      }
+      return;
+    }
     result.platform = result.platform || det.adapter.id;
     result.items = (result.items || []).filter((it) => it.streams && it.streams.length);
     result.source = result.source || (Net.proxy.ok ? 'proxy' : 'direct');
@@ -128,11 +139,21 @@ async function analyse({ html = null } = {}) {
     view.renderResult();
     view.announce(result.items.length ? `${result.items.length} item${result.items.length > 1 ? 's' : ''} found. Choose a format.` : 'Metadata found, but no streams.');
   } catch (e) {
-    if (isAbort(e) || ctrl.signal.aborted) return;
+    if (isAbort(e) || ctrl.signal.aborted) {
+      if (userCancelled && state.analysis === ctrl) {
+        ui.stage.replaceChildren();
+        view.setPhase(state.det?.status === 'ok' ? 'identified' : 'idle');
+        view.toast('Cancelled.');
+      }
+      return;
+    }
     view.showError(e, 'analyse');
   } finally {
     ui.badge.classList.remove('is-busy');
-    if (state.analysis === ctrl) state.analysis = null;
+    if (state.analysis === ctrl) {
+      state.analysis = null;
+      state.analysisCancel = null;
+    }
   }
 }
 
@@ -287,7 +308,11 @@ function init() {
     e.preventDefault();
     view.toast('Drag this button to your bookmarks bar, then click it on a post page.');
   });
-  addEventListener('resize', () => requestAnimationFrame(view.positionInk), { passive: true });
+  const syncTopbarHeight = () => {
+    const hgt = $('.topbar')?.offsetHeight;
+    if (hgt) document.documentElement.style.setProperty('--topbar-h', `${hgt}px`);
+  };
+  addEventListener('resize', () => requestAnimationFrame(() => { syncTopbarHeight(); view.positionInk(); }), { passive: true });
   document.addEventListener('pointermove', (e) => {
     const b = e.target.closest?.('.btn');
     if (!b) return;
@@ -295,8 +320,14 @@ function init() {
     b.style.setProperty('--mx', `${e.clientX - r.left}px`);
     b.style.setProperty('--my', `${e.clientY - r.top}px`);
   }, { passive: true });
-  addEventListener('keydown', (e) => { if (e.key === 'Escape' && state.job) state.job.cancel(); });
+  addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (state.job) state.job.cancel();
+      else if (state.analysisCancel) state.analysisCancel();
+    }
+  });
 
+  syncTopbarHeight();
   view.refreshProxyUI();
   const params = new URLSearchParams(location.search);
   const shared = params.get('url') || params.get('text');

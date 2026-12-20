@@ -279,6 +279,7 @@ export function createUI({ ui, state, actions }) {
     document.body.dataset.phase = phase;
     const idx = {
       idle: 0,
+      identifying: 0,
       identified: 1,
       analysing: 1,
       ready: 2,
@@ -305,10 +306,11 @@ export function createUI({ ui, state, actions }) {
     ui.stage.replaceChildren(node);
     // Bring the new panel into view if it starts low on screen, or if scroll
     // anchoring pushed its top under the sticky header (taller panel replaced a shorter one).
-    const { top, bottom } = node.getBoundingClientRect();
+    const top = ui.stage.getBoundingClientRect().top;
+    const bottom = top + node.offsetHeight;
     const header = $('.topbar')?.offsetHeight || 0;
-    if (top < header || top > innerHeight * 0.75 || (bottom > innerHeight && top > innerHeight * 0.3)) {
-      node.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
+    if (top < header + 12 || top > innerHeight * 0.75 || (bottom > innerHeight && top > innerHeight * 0.3)) {
+      ui.stage.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
     }
   }
 
@@ -337,11 +339,11 @@ export function createUI({ ui, state, actions }) {
           ` · ${a.describe(det.match)}`,
           noProxyLabel ? h('span', { class: 'tag warn', text: noProxyLabel, style: { 'margin-left': '4px' } }) : ''
         );
-        if (state.phase === 'idle' || state.phase === 'identified') setPhase('identified');
+        if (state.phase === 'idle' || state.phase === 'identifying' || state.phase === 'identified') setPhase('identified');
       } else {
         ui.hint.classList.add('warn');
         ui.hint.textContent = det.reason;
-        if (state.phase === 'identified') setPhase('idle');
+        if (state.phase === 'identified' || state.phase === 'identifying') setPhase('idle');
       }
     } else {
       setPlatform(null);
@@ -356,12 +358,15 @@ export function createUI({ ui, state, actions }) {
           : "That doesn't look like a link.";
         b.classList.add('is-warn');
       }
-      if (state.phase === 'identified') setPhase('idle');
+      if (state.phase === 'identified' || state.phase === 'identifying') setPhase('idle');
     }
   }
 
-  function renderSkeleton(det) {
+  function renderSkeleton(det, { onCancel } = {}) {
     const steps = h('ul', { class: 'steps', 'aria-label': 'Extraction steps' });
+    const cancelBtn = onCancel
+      ? h('div', { class: 'row', style: { 'margin-top': '4px' } }, h('button', { type: 'button', class: 'btn ghost small', onclick: onCancel }, icon('x'), 'Cancel'))
+      : null;
     const card = h(
       'div',
       { class: 'card skeleton enter', 'aria-busy': 'true', 'aria-label': `Analysing ${det.adapter.name} link` },
@@ -372,7 +377,8 @@ export function createUI({ ui, state, actions }) {
         h('div', { class: 'shimmer sk-line w35' }),
         h('div', { class: 'shimmer sk-line w80' }),
         h('div', { class: 'shimmer sk-line w55' }),
-        steps
+        steps,
+        cancelBtn
       )
     );
     swapStage(card);
@@ -491,6 +497,14 @@ export function createUI({ ui, state, actions }) {
         'aria-pressed': String(i === state.focus),
         'aria-label': `Show options for item ${i + 1}, ${TYPE_LABEL[it.type]}`,
         onclick: () => focusItem(i),
+        onkeydown: (e) => {
+          let j = null;
+          if (e.key === 'ArrowRight') j = (i + 1) % r.items.length;
+          else if (e.key === 'ArrowLeft') j = (i - 1 + r.items.length) % r.items.length;
+          else if (e.key === 'Home') j = 0;
+          else if (e.key === 'End') j = r.items.length - 1;
+          if (j != null) { e.preventDefault(); focusItem(j); }
+        },
       }, img, h('span', { class: 'tile-type', text: TYPE_LABEL[it.type] }), h('span', { class: 'tile-num', text: String(i + 1) }));
       return h('div', { class: 'tile-wrap' }, tile, h('label', { class: 'tile-check' }, cb));
     }));
@@ -821,6 +835,8 @@ export function createUI({ ui, state, actions }) {
       else if (t.startsWith('image/') && t !== 'image/heic') preview = h('div', { class: 'preview' }, h('img', { src: out.url, alt: 'Downloaded image' }));
     }
     const save = out.blob ? h('a', { class: 'btn primary', href: out.url, download: out.filename }, icon('download'), 'Save file') : null;
+    const fallbackMsg = out.fallbackNote || (/_unmerged\.zip$/i.test(out.filename || '') ? 'Saved separate video and audio streams with README-merge.txt containing the exact local ffmpeg command.' : '');
+    const fallbackInfo = fallbackMsg ? h('div', { class: 'callout info', role: 'note' }, icon('info'), h('div', null, h('p', { text: fallbackMsg }))) : null;
     const failedNote = out.failed?.length
       ? h('div', { class: 'callout' }, icon('warn'), h('div', null, h('p', { text: `${out.failed.length} item${out.failed.length > 1 ? 's' : ''} couldn't be downloaded and ${out.failed.length > 1 ? 'were' : 'was'} left out: ${out.failed.join(', ')}.` })))
       : null;
@@ -832,7 +848,7 @@ export function createUI({ ui, state, actions }) {
       h('div', { class: 'row', style: { 'justify-content': 'center' } }, save,
         h('button', { type: 'button', class: 'btn', onclick: actions.backToOptions }, icon('back'), 'Choose another format'),
         h('button', { type: 'button', class: 'btn ghost', onclick: actions.newLink }, icon('refresh'), 'New link')),
-      failedNote, preview);
+      fallbackInfo, failedNote, preview);
     swapStage(panel);
     announce(`Done. ${out.filename} is ready.`);
     if (!reducedMotion()) navigator.vibrate?.(12);
